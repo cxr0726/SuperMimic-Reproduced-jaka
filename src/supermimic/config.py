@@ -15,8 +15,11 @@ from supermimic.observation_layout import (
 from supermimic.policy.nets import CriticCfg, PolicyCfg
 from supermimic.robots.registry import RobotName, resolve_action_noise_std
 from supermimic.sim_context import (
-    CONTROL_SUBSTEPS, PHYSICS_STEP_MS,
-    ContextKind, resolve_context_layout, validate_ankle_encoder_bias_half_range,
+    CONTROL_SUBSTEPS,
+    PHYSICS_STEP_MS,
+    ContextKind,
+    resolve_context_layout,
+    validate_ankle_encoder_bias_half_range,
 )
 from supermimic.world_model.state_spec import StateSpecCfg, WMRepresentation
 from supermimic.world_model.wm_trainer import WMTrainerCfg
@@ -46,7 +49,11 @@ class EnvCfg:
     wm_delay_history: bool | None = None  # Khan delayed training defaults to explicit command history.
     reset_root_z_offset: float | None = None  # Actual robot only: Khan .05 m, G1 zero
     sampling_mode: str = "return"
-    reset_sampler: Literal["legacy", "window_value"] = "window_value"
+    # PartyMimic is opt-in; resume inherits the saved algorithm and parameters.
+    reset_sampler: Literal["legacy", "window_value", "partymimic"] | None = None
+    reset_diversity_clusters: int | None = None
+    reset_cluster_power: float | None = None
+    reset_failure_share: float | None = None
     return_horizon: int = 20
     return_memory: int = 256
     replay_capacity: int = 1000
@@ -131,6 +138,14 @@ def resolve_training_observations(cfg: TrainConfig, *, checkpoint_config: dict |
     from supermimic.robots.registry import get_robot_spec, resolve_robot_environment
 
     robot = get_robot_spec(cfg.robot)
+    saved_env = checkpoint_config.get("env", {}) if checkpoint_config is not None else {}
+    if cfg.env.reset_sampler is None:
+        cfg.env.reset_sampler = (saved_env.get("reset_sampler", "legacy") if checkpoint_config is not None
+                                 else "window_value")
+    for name, default in (("reset_diversity_clusters", 24), ("reset_cluster_power", 0.0),
+                          ("reset_failure_share", 0.3)):
+        if getattr(cfg.env, name) is None:
+            setattr(cfg.env, name, saved_env.get(name, default))
     if checkpoint_config is not None:
         saved_hidden = tuple(checkpoint_config.get("world_model", {}).get("hidden", LEGACY_WM_HIDDEN))
         if cfg.world_model.hidden is not None and cfg.world_model.hidden != saved_hidden:

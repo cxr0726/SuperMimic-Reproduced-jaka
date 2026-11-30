@@ -35,6 +35,7 @@ def _trainer(tmp_path, *, actor_noise=True, checkpoint_config=None):
     trainer.cfg.policy_trainer.optimizer = trainer.cfg.policy_trainer.critic_optimizer = "adam"
     trainer.cfg.env.obs_noise = actor_noise
     trainer.cfg.env.num_envs = 3
+    trainer.cfg.env.reset_sampler = "window_value"  # This fixture constructs an official window sampler.
     trainer.cfg.world_model.hidden = (8,)
     trainer.cfg.schedule.total_iterations = 3
     trainer.cfg.schedule.warmup_iterations = 40

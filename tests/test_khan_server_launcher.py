@@ -127,7 +127,7 @@ def test_dry_run_selects_isaac_observations_without_overriding_production_budget
     assert cfg.world_model.hidden_activation == "gelu"
     assert cfg.world_model.termination_mode == "analytic"
     assert cfg.policy.running_normalization and cfg.policy_trainer.critic_value_bound
-    assert "window_value sampler; horizon 20; memory 256" in result.stdout
+    assert "window_value sampler; horizon 20; memory 256; PartyMimic cluster/failure allocation is opt-in" in result.stdout
     assert cfg.policy.reference_residual_beta == 1.0
     assert cfg.policy.reference_frame_offset == 1
     assert cfg.policy.goal_noise_z == 0.01
@@ -169,6 +169,67 @@ def test_resume_and_short_execution_keep_original_lr_horizon(project):
     assert not (root / "logs").exists()
 
 
+@pytest.mark.parametrize("mode", ["partymimic", "window_value", "legacy"])
+def test_reset_sampler_selection_and_zero_cluster_ablation_reach_training_cli(project, mode):
+    result = run_launcher(project, "--dry-run", "--reset-sampler", mode,
+                          "--reset-diversity-clusters", "0", "--reset-cluster-power", "1",
+                          "--reset-failure-share", "0")
+    assert result.returncode == 0, result.stderr
+    cfg = parse_config(result.stdout)
+    resolve_training_observations(cfg)
+    assert cfg.env.reset_sampler == mode
+    assert cfg.env.reset_diversity_clusters == 0
+    assert cfg.env.reset_cluster_power == 1. and cfg.env.reset_failure_share == 0.
+    assert cfg.env.reset_min_remaining_steps == 32 and cfg.env.tail_bin_merge_fraction == 1.
+    assert cfg.env.ankle_action_second_diff_weight == -.02
+
+
+def test_party_sampler_is_opt_in_and_resolves_its_own_defaults(project):
+    result = run_launcher(project, "--dry-run", "--reset-sampler", "partymimic")
+    assert result.returncode == 0, result.stderr
+    cfg = parse_config(result.stdout)
+    assert cfg.env.reset_diversity_clusters is None
+    assert cfg.env.reset_cluster_power is None and cfg.env.reset_failure_share is None
+    resolve_training_observations(cfg)
+    assert cfg.env.reset_sampler == "partymimic"
+    assert cfg.env.reset_diversity_clusters == 24
+    assert cfg.env.reset_cluster_power == 0. and cfg.env.reset_failure_share == .3
+
+
+def test_reset_parameters_support_fractional_cluster_and_failure_shares(project):
+    result = run_launcher(project, "--dry-run", "--reset-sampler", "partymimic",
+                          "--reset-diversity-clusters", "12", "--reset-cluster-power", ".5",
+                          "--reset-failure-share", "0.2")
+    assert result.returncode == 0, result.stderr
+    cfg = parse_config(result.stdout)
+    assert cfg.env.reset_diversity_clusters == 12
+    assert cfg.env.reset_cluster_power == .5 and cfg.env.reset_failure_share == .2
+
+
+def test_omitted_reset_settings_do_not_override_resumed_sampler(project):
+    root, _ = project
+    checkpoint = root / "saved sampler.pt"
+    checkpoint.write_bytes(b"dry-run must not deserialize this checkpoint")
+    result = run_launcher(project, "--dry-run", "--resume", str(checkpoint))
+    assert result.returncode == 0, result.stderr
+    cfg = parse_config(result.stdout)
+    assert cfg.env.reset_sampler is None
+    assert cfg.env.reset_diversity_clusters is None
+    assert cfg.env.reset_cluster_power is None and cfg.env.reset_failure_share is None
+    command = shlex.split(next(line for line in result.stdout.splitlines()
+                              if line.startswith("[COMMAND]")).removeprefix("[COMMAND]"))
+    assert not any(flag.startswith(("--env.reset-sampler", "--env.reset-diversity-clusters",
+                                    "--env.reset-cluster-power", "--env.reset-failure-share"))
+                   for flag in command)
+    saved = {"env": {"reset_sampler": "window_value", "reset_diversity_clusters": 7,
+                     "reset_cluster_power": .4, "reset_failure_share": .1}}
+    resolve_training_observations(cfg, checkpoint_config=saved)
+    assert cfg.env.reset_sampler == "window_value"
+    assert cfg.env.reset_diversity_clusters == 7
+    assert cfg.env.reset_cluster_power == .4 and cfg.env.reset_failure_share == .1
+    assert not (root / "logs").exists()
+
+
 def test_ankle_encoder_bias_override_reaches_training_cli(project):
     result = run_launcher(project, "--dry-run", "--ankle-encoder-bias", "0.01")
     assert result.returncode == 0, result.stderr
@@ -202,6 +263,15 @@ def test_explicit_legacy_wm_reaches_training_cli(project):
     (["--wm-representation", "unknown"], "partymimic or legacy"),
     (["--ankle-encoder-bias", "nan"], "nonnegative decimal"),
     (["--optimizer", "--dry-run"], "requires a value"),
+    (["--reset-sampler", "unknown"], "partymimic, window_value or legacy"),
+    (["--reset-sampler", "--dry-run"], "requires a value"),
+    (["--reset-diversity-clusters", "-1"], "nonnegative integer"),
+    (["--reset-diversity-clusters", "2.5"], "nonnegative integer"),
+    (["--reset-diversity-clusters", "--dry-run"], "requires a value"),
+    (["--reset-cluster-power", "1.1"], "decimal in [0, 1]"),
+    (["--reset-cluster-power", "nan"], "decimal in [0, 1]"),
+    (["--reset-failure-share", "-0.1"], "decimal in [0, 1]"),
+    (["--reset-failure-share", "inf"], "decimal in [0, 1]"),
 ])
 def test_invalid_inputs_rejected_without_execution(project, args, expected):
     result = run_launcher(project, "--dry-run", *args)
