@@ -47,6 +47,7 @@ from supermimic.observation_layout import (
     resolve_observation_layout,
     resolve_observation_sizes,
 )
+from supermimic.reference_timing import ReferenceTiming, resolve_reference_timing
 from supermimic.robots.registry import (
     G1_TRACKED_BODIES,
     RobotName,
@@ -131,10 +132,12 @@ class SuperMimicEnvCfgArgs:
     ankle_encoder_bias_half_range: float = 0.01  # Legacy/direct API default; training passes its saved range.
     foot_mass_shared: bool | None = None  # Use the current recipe for the selected context unless specified.
     wm_representation: WMRepresentation = "partymimic"
+    reference_timing: ReferenceTiming | None = None
 
 
 def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
     robot_spec = get_robot_spec(a.robot)
+    reference_timing = resolve_reference_timing(a.robot, a.reference_timing)
     if a.disable_neck_action_noise and a.robot != "khan_mini":
         raise ValueError("disable_neck_action_noise is only supported for Khan Mini")
     a.context_layout = resolve_context_layout(a.robot, a.context_layout)
@@ -270,6 +273,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             root_body_name=robot_spec.root_body,
             body_names=robot_spec.tracked_bodies,
             robot_name=robot_spec.name,
+            reference_timing=reference_timing,
             entity_name="robot",
             future_frames=a.future_frames,
             bin_frames=a.bin_frames,
@@ -445,6 +449,21 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             params={"command_name": "motion", "std": tracking_rewards.std_foot_ori,
                     "body_names": KHAN_FOOT_BODIES},
         )
+    if reference_timing == "post_step":
+        for name, quantity in (
+            ("motion_global_root_pos", "root_pos"), ("motion_global_root_ori", "root_ori"),
+            ("motion_body_pos", "body_pos"), ("motion_body_ori", "body_ori"),
+            ("motion_body_lin_vel", "body_lin"), ("motion_body_ang_vel", "body_ang"),
+            ("motion_foot_pos", "body_pos"), ("motion_foot_ori", "body_ori"),
+        ):
+            if name in rewards:
+                rewards[name].func = sm_rewards.post_step_body_tracking_exp
+                rewards[name].params["quantity"] = quantity
+                if name.startswith("motion_foot_"):
+                    rewards[name].params["individual_kernels"] = True
+        for name in ("motion_neck_pos", "motion_neck_vel"):
+            if name in rewards:
+                rewards[name].params["post_step"] = True
     if tracking_rewards.w_ankle_action_second_diff:
         rewards["ankle_action_second_diff_l2"] = RewardTermCfg(
             func=sm_rewards.ankle_action_second_diff_l2,

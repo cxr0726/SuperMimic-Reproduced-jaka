@@ -54,6 +54,15 @@ def test_checkpoint_policy_roundtrip_uses_robot_layout(tmp_path, robot, legacy, 
     goal = torch.randn(2, loaded.cfg.goal_dim)
     torch.testing.assert_close(loaded(obs, goal), original(obs, goal), rtol=0, atol=0)
     assert config.get("robot", "g1") == robot
+    assert loaded.checkpoint_reference_timing == config["env"]["reference_timing"] == "legacy"
+
+
+def test_checkpoint_preserves_explicit_post_step_reference_timing(tmp_path):
+    path, _, checkpoint = _checkpoint(tmp_path, "khan_mini")
+    checkpoint["config"]["env"]["reference_timing"] = "post_step"
+    torch.save(checkpoint, path)
+    policy, config = benchmark.load_policy_from_checkpoint(path, "cpu")
+    assert policy.checkpoint_reference_timing == config["env"]["reference_timing"] == "post_step"
 
 
 @pytest.mark.parametrize("bad_field,bad_value", [("num_joints", 29), ("goal_dim", 680)])
@@ -158,7 +167,9 @@ def test_training_resume_rejects_anchor_switch_before_loading_models(tmp_path, s
     trainer.device = "cpu"
     path = tmp_path / "wrong_anchor.pt"
     torch.save({"config": {"robot": "khan_mini",
-                           "env": {"anchor_obs": saved_anchor, "future_frames": 10},
+                           "env": {"anchor_obs": saved_anchor, "future_frames": 10,
+                                   "reference_timing": trainer.cfg.env.reference_timing,
+                                   "reset_sampler": trainer.cfg.env.reset_sampler},
                            "policy": {"num_joints": 27, "history": 10,
                                       "goal_dim": 640 + (9 if saved_anchor else 0)}}}, path)
     # Deliberately no model or optimizer attributes: reject metadata before loading any state.

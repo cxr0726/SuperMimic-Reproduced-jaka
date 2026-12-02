@@ -1,7 +1,7 @@
 """Record benchmark-layout failure traces without changing policy or physics.
 
-The hooks only read tensors. Rewards/termination retain mjlab's normal 0.005 s
-derived-kinematics lag; terminal qpos/qvel are saved before automatic reset.
+The hooks read tensors at the checkpoint's normal scoring instant.
+Terminal qpos/qvel are saved before automatic reset.
 The displayed robot AND reference freeze after the first termination. A separate
 continuous reference root is stored solely for a common comparison camera.
 
@@ -39,7 +39,7 @@ def cpu(tensor):
 def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: float, device: str):
     policy, config = load_policy_from_checkpoint(ckpt, device)
     representation = checkpoint_wm_representation(config)
-    context_layout = config.get("world_model", {}).get("state_spec", {}).get("context_layout", "base")
+    context_layout = policy.checkpoint_context_layout
     iteration = int(torch.load(ckpt, map_location="cpu", weights_only=False)["iteration"])
     spec = get_robot_spec(config["robot"])
     if spec.name != "khan_mini":
@@ -52,6 +52,8 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
         npz_files=files, num_envs=len(files), robot=spec.name,
         history_length=policy.cfg.history, future_frames=config["env"]["future_frames"],
         observation_layout=policy.cfg.observation_layout,
+        reference_timing=policy.checkpoint_reference_timing,
+        context_layout=context_layout, foot_tracking=policy.checkpoint_foot_tracking,
         anchor_obs=config["env"].get("anchor_obs", False), episode_length_s=1e5,
         action_noise_std=0.0, obs_noise=False, reset_noise=False, domain_randomization=False,
         actuator_delay=False, reset_root_z_offset=config["env"].get("reset_root_z_offset"),
@@ -113,15 +115,17 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
 
         def snapshot(reward):
             root_pos = cmd.robot_root_pos_w[ids]
-            ref_pos = cmd.root_pos_w[ids]
+            ref_qpos = lib.ref_qpos_qvel(cmd.scored_frame[ids])[0]
+            ref_pos = ref_qpos[:, :3] + env.scene.env_origins[ids]
+            ref_quat = ref_qpos[:, 3:7]
             gravity = robot.data.gravity_vec_w[ids]
             rob_gz = quat_apply_inverse(cmd.robot_root_quat_w[ids], gravity)[:, 2]
-            ref_gz = quat_apply_inverse(cmd.root_quat_w[ids], gravity)[:, 2]
+            ref_gz = quat_apply_inverse(ref_quat, gravity)[:, 2]
             return {
                 "s_next": cpu(io.read()[ids]),
-                "ref_qpos": cpu(lib.ref_qpos_qvel(cmd.frame[ids])[0]),
+                "ref_qpos": cpu(ref_qpos),
                 "ref_root_pos": cpu(ref_pos - env.scene.env_origins[ids]),
-                "ref_root_quat": cpu(cmd.root_quat_w[ids]),
+                "ref_root_quat": cpu(ref_quat),
                 "root_pos_at_check": cpu(root_pos - env.scene.env_origins[ids]),
                 "root_quat_at_check": cpu(cmd.robot_root_quat_w[ids]),
                 "height_error_at_check": cpu((root_pos[:, 2] - ref_pos[:, 2]).abs()),
@@ -227,6 +231,7 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
             lengths=np.full(count, steps_limit + 1), failure_steps=failure_steps, terminal_steps=terminal_steps,
             failed=failure_steps >= 0, norm_return=rewards / (max_reward * executed_steps),
             robot=np.array(spec.name), fps=np.array(1 / dt), checkpoint_iteration=np.array(iteration),
+            reference_timing=np.array(lib.reference_timing),
             freeze_after_terminal=np.array(True), joint_names=np.array(joint_names),
         )
         transitions_path = out_dir / f"transitions_{suffix}.npz"
@@ -234,6 +239,7 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
         for key in ("s", "s_next"):
             arrays[key] = from_mujoco_state(torch.from_numpy(arrays[key]), representation).numpy()
         np.savez_compressed(transitions_path, **arrays, state_representation=representation,
+                            reference_timing=np.array(lib.reference_timing),
                             joint_names=np.array(joint_names), soft_limits=soft, hard_limits=hard,
                             effort_limits=effort_limit, dt=np.array(dt))
         csv_path = out_dir / f"trace_{suffix}.csv"
@@ -259,9 +265,10 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
             })
         payload = {
             "checkpoint": str(ckpt.resolve()), "iteration": iteration, "seconds": seconds,
+            "reference_timing": lib.reference_timing,
             "num_envs": n, "all_clip_names_in_environment_order": names, "dt": dt,
             "protocol": "Original benchmark layout and reset queue; first-frame start, no noise/DR, foot friction 1.0.",
-            "capture_semantics": "qpos/qvel are post-integration; height/tilt at termination check use normal mjlab derived kinematics lagging 0.005 s. No extra forward is invoked. Actual terminal raw state is separately confirmed in pre-reset hook. Video robot and reference freeze after the first termination; camera reference stays continuous.",
+            "capture_semantics": "qpos/qvel are post-integration. Height/tilt come from the environment's scoring instant. Post_step refreshes kinematics at the integrated pose; legacy retains a 0.005 s lag. The pre-reset hook confirms the terminal raw state. Robot and reference freeze at termination; the camera reference continues.",
             "limits_note": "Soft limits are reward boundaries, not physical hard limits. Effort saturation threshold is 99% of configured cap, sampled once per control step, not every physics substep.",
             "rollout": str(rollout_path.resolve()), "transitions": str(transitions_path.resolve()),
             "trace_csv": str(csv_path.resolve()), "clips": summaries,

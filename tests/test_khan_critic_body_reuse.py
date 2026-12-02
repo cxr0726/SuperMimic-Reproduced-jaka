@@ -122,9 +122,11 @@ def test_reused_body_poses_preserve_activation_checkpoint_results_and_rng():
                                    msg=name)
 
 
-def test_reward_uses_previous_reference_and_cached_critic_uses_current_reference():
+@pytest.mark.parametrize("timing", ["legacy", "post_step"])
+def test_reward_and_cached_critic_follow_reference_timing(timing):
     torch.manual_seed(334)
     wm, policy, critic, library = _training_components()
+    library.reference_timing = timing
     trainer = PolicyTrainer(wm, policy, critic, library, PolicyTrainerCfg(
         horizon=3, history=5, future_frames=5, observation_layout="isaac_khan", compile=None,
     ))
@@ -139,9 +141,10 @@ def test_reward_uses_previous_reference_and_cached_critic_uses_current_reference
         old_ref = reference_at(library, rollout.frames[time])
         current_ref = reference_at(library, rollout.frames[time + 1])
         next_state, action = rollout.states[time + 1], rollout.actions[time]
+        score_ref, other_ref = (current_ref, old_ref) if timing == "post_step" else (old_ref, current_ref)
         with torch.no_grad():
-            expected_reward = wm.heads.reward(next_state, action, previous_action, old_ref)["total"]
-            wrong_reward = wm.heads.reward(next_state, action, previous_action, current_ref)["total"]
+            expected_reward = wm.heads.reward(next_state, action, previous_action, score_ref)["total"]
+            wrong_reward = wm.heads.reward(next_state, action, previous_action, other_ref)["total"]
             expected_errors = wm.heads.critic_error_features(next_state, current_ref)
             wrong_errors = wm.heads.critic_error_features(next_state, old_ref)
         torch.testing.assert_close(rollout.rewards[time], expected_reward, rtol=0, atol=1e-7)

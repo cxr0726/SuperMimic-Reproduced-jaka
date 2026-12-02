@@ -166,6 +166,8 @@ def test_zero_beta_still_preserves_explicit_residual_checkpoint_contract():
 
 def test_trainer_rejects_legacy_resume_before_touching_model_state(tmp_path):
     cfg = TrainConfig(robot="khan_mini")
+    cfg.env.reference_timing = "legacy"
+    cfg.env.reset_sampler = "legacy"
     resolve_training_observations(cfg)
     path = tmp_path / "legacy.pt"
     # Deliberately no model/optimizer state: refusal must precede any load.

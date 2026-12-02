@@ -13,6 +13,7 @@ from supermimic.observation_layout import (
     resolve_observation_sizes,
 )
 from supermimic.policy.nets import CriticCfg, PolicyCfg
+from supermimic.reference_timing import ReferenceTiming, checkpoint_reference_timing, resolve_reference_timing
 from supermimic.robots.registry import RobotName, resolve_action_noise_std
 from supermimic.sim_context import (
     CONTROL_SUBSTEPS,
@@ -71,6 +72,7 @@ class EnvCfg:
     disable_neck_action_noise: bool = False  # Historical Khan runs with nonzero action_noise_std.
     ankle_encoder_bias_half_range: float | None = None  # Fresh Khan DR v3/v4: .02 rad; legacy/G1: .01.
     foot_mass_shared: bool | None = None  # Fresh Khan DR v4 shares one added mass between both feet.
+    reference_timing: ReferenceTiming | None = None  # Fresh Khan: post_step; resume: saved convention.
 
 
 @dataclass
@@ -139,6 +141,13 @@ def resolve_training_observations(cfg: TrainConfig, *, checkpoint_config: dict |
 
     robot = get_robot_spec(cfg.robot)
     saved_env = checkpoint_config.get("env", {}) if checkpoint_config is not None else {}
+    if checkpoint_config is not None:
+        saved_timing = checkpoint_reference_timing(checkpoint_config)
+        if cfg.env.reference_timing is not None and cfg.env.reference_timing != saved_timing:
+            raise ValueError(f"Checkpoint reference timing is {saved_timing!r}; changing it requires a fresh run")
+        cfg.env.reference_timing = saved_timing
+    else:
+        cfg.env.reference_timing = resolve_reference_timing(cfg.robot, cfg.env.reference_timing)
     if cfg.env.reset_sampler is None:
         cfg.env.reset_sampler = (saved_env.get("reset_sampler", "legacy") if checkpoint_config is not None
                                  else "window_value")

@@ -6,8 +6,8 @@ Hook usage (see ``mjlab/managers/recorder_manager.py``):
 * ``record_post_step()``      for envs that did not reset: write row (s_t, a_t, a_exec, xi, r, ...),
                               then remember s_{t+1} as the next row's state.
 * ``record_pre_reset(ids)``   terminal step: write the last transition row plus a *terminal* row
-                              holding s_{T+1} with its termination label; qpos/qvel are final here
-                              even though derived kinematics are one substep stale.
+                              holding the reached state and its physical failure label,
+                              before mjlab replaces qpos/qvel with the reset pose.
 """
 
 from __future__ import annotations
@@ -78,8 +78,9 @@ class ReplayRecorder(RecorderTerm):
         self._remember(env_ids)
         self.ep_start[env_ids] = True
 
-    def _write_rows(self, ids: torch.Tensor, done_next: torch.Tensor) -> None:
+    def _write_rows(self, ids: torch.Tensor) -> None:
         env = self._env
+        reward = env.reward_buf[ids]
         self.last_step_states[ids] = self.prev_s[ids]
         self.last_step_actions[ids] = self.action_term.executed_raw[ids]
         self.buffer.add(
@@ -88,11 +89,13 @@ class ReplayRecorder(RecorderTerm):
             a=env.action_manager.action[ids],
             a_exec=self.action_term.executed_raw[ids],
             xi=self.prev_xi[ids],
-            r=env.reward_buf[ids],
-            done=done_next,
+            r=reward,
+            # sample_windows reads failure labels from destination states.
+            # Every action row starts in a live state, even the last action.
+            done=torch.zeros_like(reward),
             frame=self.prev_frame[ids],
             clip=self.prev_clip[ids],
-            terminal=torch.zeros_like(done_next, dtype=torch.bool),
+            terminal=torch.zeros_like(ids, dtype=torch.bool),
             ep_start=self.ep_start[ids],
         )
         self.ep_start[ids] = False
@@ -102,9 +105,12 @@ class ReplayRecorder(RecorderTerm):
             return
         env = self._env
         terminated = env.reset_terminated[env_ids].float()
-        self._write_rows(env_ids, terminated)
+        self._write_rows(env_ids)
         # Terminal row: the state reached by the last action (no transition out of it).
         cmd = self.command
+        # Auto-reset runs before the command manager advances. The sentinel
+        # represents the reached state, while the action row retains its source.
+        frame = cmd.library.transition_frame(self.prev_frame[env_ids])
         s_next = self.state_io.read()[env_ids]
         zeros_a = torch.zeros(env_ids.numel(), self.action_dim, device=env.device)
         self.buffer.add(
@@ -115,8 +121,8 @@ class ReplayRecorder(RecorderTerm):
             xi=self.prev_xi[env_ids],
             r=torch.zeros(env_ids.numel(), device=env.device),
             done=terminated,
-            frame=cmd.frame[env_ids],
-            clip=cmd.library.frame_clip[cmd.frame[env_ids]],
+            frame=frame,
+            clip=self.prev_clip[env_ids],
             terminal=torch.ones(env_ids.numel(), dtype=torch.bool, device=env.device),
             ep_start=torch.zeros(env_ids.numel(), dtype=torch.bool, device=env.device),
         )
@@ -131,7 +137,7 @@ class ReplayRecorder(RecorderTerm):
         ids = mask.nonzero().squeeze(-1)
         if ids.numel() == 0:
             return
-        self._write_rows(ids, torch.zeros(ids.numel(), device=env.device))
+        self._write_rows(ids)
         self._remember(ids)
 
 

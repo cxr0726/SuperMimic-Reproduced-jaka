@@ -107,7 +107,7 @@ def verify_environment(env, baseline, value, mujoco, np):
 
 
 class TraceCapture:
-    """Read at the normal reward check, before any automatic reset or forward."""
+    """Read at the normal reward check before automatic reset."""
 
     def __init__(self, env, names, selected, np, torch):
         self.env, self.np, self.torch = env, np, torch
@@ -254,6 +254,9 @@ def main():
     # to the checkpoint's original complete source/asset contract.
     validate_robot_contract(checkpoint, "khan_mini", cfg["env"]["observation_layout"])
     policy, cfg = benchmark.load_policy_from_checkpoint(args.ckpt, "cpu")
+    reference_timing = getattr(policy, "checkpoint_reference_timing", "legacy")
+    if reference_timing != (cfg["env"].get("reference_timing") or "legacy"):
+        raise ValueError("The snapshot cannot evaluate this checkpoint's reference timing")
     baseline = khan.get_khan_mini_spec().compile()
     files = [str(path.resolve()) for path in discover_npz(args.npz_dir.resolve())]
     if args.clips:
@@ -278,9 +281,10 @@ def main():
         "num_envs": num_envs, "device": args.device, "trace_clips": args.trace_clips,
         "npz_sha256": {path: sha256(Path(path)) for path in files},
         "protocol": {"original_benchmark_loop": True, "seed": 0, "start_frame": 0,
+                     "reference_timing": reference_timing,
                      "noise": False, "domain_randomization": False, "actuator_delay": False,
                      "foot_friction": 1.0, "reset_root_z_offset": cfg["env"].get("reset_root_z_offset")},
-        "trace_semantics": "One sample per 20 ms control step, before automatic reset. q/qd are post-integration; effort and foot link-derived kinematics retain benchmark's usual last-physics-step lag (5 ms). No extra forward or sensor refresh. Foot link origin height/velocity are kinematic diagnostics, not contact/sole-penetration measurements. Terminal states included; reset discontinuities excluded. FFT >=10 Hz is limited by 25 Hz Nyquist.",
+        "trace_semantics": "One sample per 20 ms control step at the reward check, before automatic reset. q/qd are post-integration. Post_step scoring refreshes link kinematics at that pose; legacy scoring retains the 5 ms lag. Foot height/velocity describe the link origin. FFT Nyquist frequency is 25 Hz.",
     }
     with armature_factory(khan, args.armature):
         entity = khan.get_khan_mini_cfg()
@@ -331,7 +335,11 @@ def main():
             if len(results) != len(files) or {r.name for r in results} != {Path(p).stem for p in files}:
                 raise ValueError("Benchmark output clips differ from the requested set")
             for result in results:
-                assert 0 < result.steps <= result.frames + 1
+                if reference_timing == "post_step":
+                    assert 0 < result.steps <= result.frames - 1
+                    assert result.failed or result.steps == result.frames - 1
+                else:
+                    assert 0 < result.steps <= result.frames + 1
                 assert result.fail_step == (result.steps if result.failed else -1)
                 assert math.isfinite(result.norm_return)
                 assert all(math.isfinite(value) for value in result.terms.values())
@@ -340,7 +348,7 @@ def main():
                 if result.name in trace_summary:
                     assert result.steps == trace_summary[result.name]["steps"]
                     assert result.failed == trace_summary[result.name]["terminated"]
-            payload = {"summary": benchmark.summarize(results),
+            payload = {"summary": benchmark.summarize(results), "reference_timing": reference_timing,
                        "clips": [asdict(result) for result in results], "trace_summary": trace_summary}
             args.out.write_text(json.dumps(payload, indent=2) + "\n")
             manifest["wall_time_s"] = time.monotonic() - started

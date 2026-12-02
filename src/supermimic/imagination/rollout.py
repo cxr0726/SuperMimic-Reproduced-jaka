@@ -84,6 +84,7 @@ class ImagRollout:
     critic_reference: ReferenceFrame | None = None  # Khan current frames, flattened (H+1)*n
     critic_body_pos: torch.Tensor | None = None  # (H+1, n, tracked bodies, 3), actual world poses
     critic_body_quat: torch.Tensor | None = None  # (H+1, n, tracked bodies, 4), only final poses retain grad
+    clip_end: torch.Tensor | None = None  # (n,) finite reference ended at s_H, independent of physical failure
 
 
 def imagine(
@@ -120,10 +121,10 @@ def imagine(
     n = start.state.shape[0]
     if horizon < 1:
         raise ValueError("imagination horizon must be positive")
-    if validate_horizon:
-        last = lib.last_frame_of(start.frame)
-        if bool((start.frame + horizon > last).any()):
-            raise ValueError("an imagined start must have a full reference horizon within its clip")
+    post_step = getattr(lib, "reference_timing", "legacy") == "post_step"
+    last = lib.last_frame_of(start.frame) if post_step or validate_horizon else None
+    if validate_horizon and bool((start.frame + horizon > last).any()):
+        raise ValueError("an imagined start must have a full reference horizon within its clip")
     q0 = lib.default_joint_pos
     layout = getattr(policy.cfg, "observation_layout", "supermimic")
     if future_frames is None:
@@ -286,6 +287,10 @@ def imagine(
     term_sum = torch.zeros(len(term_names), device=device)
 
     for t in range(horizon):
+        # Actor observations still use frame f. For post-step timing, score the
+        # state reached by this action against f+1, including the last frame.
+        next_ref = ref_at(t + 1)
+        score_ref = next_ref if post_step else ref
         history_args = (prev_exec, first_step) if first_step is not None else ()
         reward_history = {}
         if use_second_diff:
@@ -311,14 +316,14 @@ def imagine(
                     a = checkpoint(policy_forward_fn, obs_flat, goals[-1], **encoder_kwargs,
                                    use_reentrant=False, preserve_rng_state=checkpoint_preserve_rng_state)
                 step_result = checkpoint(
-                    step_fn, s, a, a_prev, start.xi, ref, *history_args,
+                    step_fn, s, a, a_prev, start.xi, score_ref, *history_args,
                     use_reentrant=False, preserve_rng_state=checkpoint_preserve_rng_state,
                     **reward_history,
                 )
         else:
             a = (decode_from_latent_fn(obs_flat, goals[-1], latents[t]) if batch_encoder else
                  policy_forward_fn(obs_flat, goals[-1], **encoder_kwargs))
-            step_result = step_fn(s, a, a_prev, start.xi, ref, *history_args, **reward_history)
+            step_result = step_fn(s, a, a_prev, start.xi, score_ref, *history_args, **reward_history)
         if returns_body_poses:
             s_next, r, term_vec, logits, obs_clean, anchor_pose, body_pos, body_quat = step_result
             if cache_body_poses:
@@ -334,7 +339,7 @@ def imagine(
         term_sum += term_vec.detach().mean(-1)
 
         frame = frames_all[t + 1]
-        ref = ref_at(t + 1)
+        ref = next_ref
         hist = hist[1:] + [(obs_clean + sensor_noise[t] if obs_noise else obs_clean)
                           if batch_encoder else add_noise(obs_clean)]
         if use_second_diff:
@@ -371,4 +376,5 @@ def imagine(
         critic_reference=ref_all if layout == "isaac_khan" else None,
         critic_body_pos=torch.stack(critic_body_pos) if critic_body_pos is not None else None,
         critic_body_quat=torch.stack(critic_body_quat) if critic_body_quat is not None else None,
+        clip_end=(frame == last) if post_step else None,
     )

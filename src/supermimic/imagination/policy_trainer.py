@@ -340,8 +340,10 @@ class PolicyTrainer:
                 values = self._critic_value_fn(feat_d.reshape(H1 * n, -1), goals_d.reshape(H1 * n, -1),
                                               xi_rep.reshape(H1 * n, -1), e_root_d.reshape(H1 * n, -1),
                                               errors_d.reshape(H1 * n, -1) if errors_d is not None else None).reshape(H1, n)
-                raw_targets = self._gae_targets_fn(ro.rewards.detach(), ro.dhat[1:].detach(), values,
-                                                   cfg.gamma, cfg.gae_lambda)  # (H, n)
+                raw_targets = self._gae_targets_fn(
+                    ro.rewards.detach(), ro.dhat[1:].detach(), values, cfg.gamma,
+                    cfg.gae_lambda, getattr(ro, "clip_end", None),
+                )  # (H, n)
                 targets = (raw_targets.clamp(max=self.value_ceiling)
                            if cfg.critic_value_bound else raw_targets)
                 X_feat = feat_d[:-1].reshape(-1, feat_d.shape[-1])

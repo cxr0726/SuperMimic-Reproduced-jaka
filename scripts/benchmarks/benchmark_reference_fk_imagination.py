@@ -30,6 +30,7 @@ from supermimic.imagination.policy_trainer import PolicyTrainer, PolicyTrainerCf
 from supermimic.imagination.rollout import imagine
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.policy.nets import Critic, CriticCfg, PolicyCfg
+from supermimic.reference_timing import checkpoint_reference_timing
 from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
 from supermimic.robots.registry import get_robot_spec
 from supermimic.world_model.heads import AnalyticHeads
@@ -73,6 +74,7 @@ def restore_config(obj, saved):
         else:
             setattr(obj, field.name, tuple(value) if isinstance(current, tuple) else value)
     if isinstance(obj, TrainConfig):
+        obj.env.reference_timing = checkpoint_reference_timing(saved)
         obj.world_model.state_spec.representation = checkpoint_wm_representation(saved)
         obj.env.context_layout = checkpoint_context_layout(saved)
         obj.env.foot_tracking = checkpoint_foot_tracking(saved)
@@ -192,7 +194,7 @@ def main():
     critic.requires_grad_(False)
     lib = MotionLibrary([args.library], spec.tracked_bodies, q0, device=device,
                         compact=True, robot_name=cfg.robot, root_body_name=spec.root_body,
-                        reference_fk_compile=True)
+                        reference_fk_compile=True, reference_timing=cfg.env.reference_timing)
     compiled_fn, eager_fn = lib._reference_bodies_fn, lib._compact_bodies
     trainer = PolicyTrainer(wm, policy, critic, lib, cfg.policy_trainer)
     n, horizon, history = cfg.policy_trainer.batch_size, cfg.policy_trainer.horizon, cfg.policy.history

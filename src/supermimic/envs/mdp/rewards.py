@@ -32,7 +32,7 @@ NECK_JOINT_NAMES = ("Neck_yaw_joint", "Neck_pitch_joint")
 KHAN_FOOT_BODY_NAMES = KHAN_FOOT_BODIES
 
 
-def _selected_joints(values: torch.Tensor, ids: Sequence[int]) -> torch.Tensor:
+def _select_scalars(values: torch.Tensor, ids: Sequence[int]) -> torch.Tensor:
     # Static selects avoid implicit pageable CPU->CUDA copies of list indices
     # when an entire (uncompiled as well as compiled) update is captured.
     return torch.stack([values[..., index] for index in ids], dim=-1)
@@ -95,9 +95,9 @@ def action_second_diff_l2(
     joint_ids: Sequence[int], valid: torch.Tensor,
 ) -> torch.Tensor:
     """Squared second difference of normalized commands with two real predecessors."""
-    previous = _selected_joints(prev_action, joint_ids)
-    latest_delta = _selected_joints(action, joint_ids) - previous
-    previous_delta = previous - _selected_joints(prev_prev_action, joint_ids)
+    previous = _select_scalars(prev_action, joint_ids)
+    latest_delta = _select_scalars(action, joint_ids) - previous
+    previous_delta = previous - _select_scalars(prev_prev_action, joint_ids)
     return torch.where(valid, (latest_delta - previous_delta).square().sum(-1), 0.0)
 
 
@@ -121,26 +121,34 @@ def joint_tracking_error_exp(
 
 def motion_neck_position_error_exp(
     env: ManagerBasedRlEnv, command_name: str, std: float, asset_cfg: SceneEntityCfg,
+    post_step: bool = False,
 ) -> torch.Tensor:
     """Track reference neck angles using the resolved entity joint selection."""
     command = env.command_manager.get_term(command_name)
     robot = env.scene[asset_cfg.name]
     return joint_tracking_error_exp(
         robot.data.joint_pos[:, asset_cfg.joint_ids],
-        command.joint_pos[:, asset_cfg.joint_ids], std,
+        (command.post_step_ref() if post_step else command).joint_pos[:, asset_cfg.joint_ids], std,
     )
 
 
 def motion_neck_velocity_error_exp(
     env: ManagerBasedRlEnv, command_name: str, std: float, asset_cfg: SceneEntityCfg,
+    post_step: bool = False,
 ) -> torch.Tensor:
     """Track reference neck velocities using the same core as imagined rewards."""
     command = env.command_manager.get_term(command_name)
     robot = env.scene[asset_cfg.name]
     return joint_tracking_error_exp(
         robot.data.joint_vel[:, asset_cfg.joint_ids],
-        command.joint_vel[:, asset_cfg.joint_ids], std,
+        (command.post_step_ref() if post_step else command).joint_vel[:, asset_cfg.joint_ids], std,
     )
+
+
+def _mean_foot_kernels(errors: torch.Tensor, std: float) -> torch.Tensor:
+    if std <= 0 or errors.shape[-1] != 2:
+        raise ValueError("Foot tracking requires two feet and a positive std")
+    return torch.exp(-errors / std**2).mean(-1)
 
 
 def foot_position_tracking_exp(
@@ -155,7 +163,7 @@ def foot_position_tracking_exp(
     """
     if std <= 0 or actual.shape[-2:] != (2, 3) or reference.shape != actual.shape:
         raise ValueError("Foot position tracking requires two matching foot poses and a positive std")
-    return torch.exp(-(reference - actual).square().sum(-1) / std**2).mean(-1)
+    return _mean_foot_kernels((reference - actual).square().sum(-1), std)
 
 
 def foot_orientation_tracking_exp(
@@ -164,7 +172,7 @@ def foot_orientation_tracking_exp(
     """Mean of the two foot orientation kernels (geodesic angles in radians)."""
     if std <= 0 or actual.shape[-2:] != (2, 4) or reference.shape != actual.shape:
         raise ValueError("Foot orientation tracking requires two matching foot poses and a positive std")
-    return torch.exp(-_sq_quat_err(reference, actual) / std**2).mean(-1)
+    return _mean_foot_kernels(_sq_quat_err(reference, actual), std)
 
 
 def foot_body_indices(
@@ -217,8 +225,7 @@ def reanchor_reference(
     Shapes: bodies (N, B, ·), anchors (N, ·).
     """
     nb = ref_body_pos_w.shape[-2]
-    delta_pos = robot_anchor_pos_w.clone()
-    delta_pos = torch.cat([delta_pos[..., :2], ref_anchor_pos_w[..., 2:3]], dim=-1)  # (N,3)
+    delta_pos = torch.cat([robot_anchor_pos_w[..., :2], ref_anchor_pos_w[..., 2:3]], dim=-1)  # (N,3)
     delta_ori = yaw_quat(quat_mul(robot_anchor_quat_w, quat_inv(ref_anchor_quat_w)))  # (N,4)
     delta_ori_b = delta_ori[..., None, :].expand(*delta_ori.shape[:-1], nb, 4)
     rel_quat = quat_mul(delta_ori_b, ref_body_quat_w)
@@ -230,6 +237,46 @@ def _sq_quat_err(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
     """Squared geodesic angle between quaternions, smooth at zero (== quat_error_magnitude**2)."""
     v = quat_box_minus(q1, q2)
     return (v * v).sum(-1)
+
+
+def body_tracking_errors(
+    robot_body_pos_w: torch.Tensor, robot_body_quat_w: torch.Tensor,
+    robot_body_lin_vel_w: torch.Tensor, robot_body_ang_vel_w: torch.Tensor,
+    ref_body_pos_w: torch.Tensor, ref_body_quat_w: torch.Tensor,
+    ref_body_lin_vel_w: torch.Tensor, ref_body_ang_vel_w: torch.Tensor, anchor_index: int,
+) -> dict[str, torch.Tensor]:
+    """Squared tracking errors, retaining each body so foot kernels can be averaged separately."""
+    ra_pos = robot_body_pos_w[..., anchor_index, :]
+    ra_quat = robot_body_quat_w[..., anchor_index, :]
+    ma_pos = ref_body_pos_w[..., anchor_index, :]
+    ma_quat = ref_body_quat_w[..., anchor_index, :]
+    rel_pos, rel_quat = reanchor_reference(ref_body_pos_w, ref_body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
+
+    return {
+        "root_pos": (ma_pos - ra_pos).square().sum(-1),
+        "root_ori": _sq_quat_err(ma_quat, ra_quat),
+        "body_pos": (rel_pos - robot_body_pos_w).square().sum(-1),
+        "body_ori": _sq_quat_err(rel_quat, robot_body_quat_w),
+        "body_lin": (ref_body_lin_vel_w - robot_body_lin_vel_w).square().sum(-1),
+        "body_ang": (ref_body_ang_vel_w - robot_body_ang_vel_w).square().sum(-1),
+    }
+
+
+def post_step_body_tracking_exp(
+    env: ManagerBasedRlEnv, command_name: str, std: float, quantity: str,
+    body_names: Sequence[str] | None = None, individual_kernels: bool = False,
+) -> torch.Tensor:
+    cmd = env.command_manager.get_term(command_name)
+    errors = cmd.post_step_tracking_errors()[quantity]
+    if individual_kernels:
+        ids = foot_body_indices(cmd.cfg.body_names, KHAN_FOOT_BODY_NAMES if body_names is None else body_names)
+        return _mean_foot_kernels(_select_scalars(errors, ids), std)
+    if body_names is not None:
+        ids = tuple(cmd.cfg.body_names.index(name) for name in body_names)
+        errors = _select_scalars(errors, ids)
+    if errors.ndim == 2:
+        errors = errors.mean(-1)
+    return torch.exp(-errors / std**2)
 
 
 def tracking_reward_terms(
@@ -258,18 +305,10 @@ def tracking_reward_terms(
     second_diff_valid: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Per-term weighted, dt-scaled rewards (N,) plus 'total'."""
-    ra_pos = robot_body_pos_w[..., anchor_index, :]
-    ra_quat = robot_body_quat_w[..., anchor_index, :]
-    ma_pos = ref_body_pos_w[..., anchor_index, :]
-    ma_quat = ref_body_quat_w[..., anchor_index, :]
-    rel_pos, rel_quat = reanchor_reference(ref_body_pos_w, ref_body_quat_w, ma_pos, ma_quat, ra_pos, ra_quat)
-
-    e_root_pos = ((ma_pos - ra_pos) ** 2).sum(-1)
-    e_root_ori = _sq_quat_err(ma_quat, ra_quat)
-    e_body_pos = ((rel_pos - robot_body_pos_w) ** 2).sum(-1).mean(-1)
-    e_body_ori = _sq_quat_err(rel_quat, robot_body_quat_w).mean(-1)
-    e_body_lin = ((ref_body_lin_vel_w - robot_body_lin_vel_w) ** 2).sum(-1).mean(-1)
-    e_body_ang = ((ref_body_ang_vel_w - robot_body_ang_vel_w) ** 2).sum(-1).mean(-1)
+    errors = body_tracking_errors(
+        robot_body_pos_w, robot_body_quat_w, robot_body_lin_vel_w, robot_body_ang_vel_w,
+        ref_body_pos_w, ref_body_quat_w, ref_body_lin_vel_w, ref_body_ang_vel_w, anchor_index,
+    )
 
     lo = soft_limits[..., 0]
     hi = soft_limits[..., 1]
@@ -279,12 +318,12 @@ def tracking_reward_terms(
 
     dt = cfg.dt
     terms = {
-        "motion_global_root_pos": dt * cfg.w_root_pos * torch.exp(-e_root_pos / cfg.std_root_pos**2),
-        "motion_global_root_ori": dt * cfg.w_root_ori * torch.exp(-e_root_ori / cfg.std_root_ori**2),
-        "motion_body_pos": dt * cfg.w_body_pos * torch.exp(-e_body_pos / cfg.std_body_pos**2),
-        "motion_body_ori": dt * cfg.w_body_ori * torch.exp(-e_body_ori / cfg.std_body_ori**2),
-        "motion_body_lin_vel": dt * cfg.w_body_lin_vel * torch.exp(-e_body_lin / cfg.std_body_lin_vel**2),
-        "motion_body_ang_vel": dt * cfg.w_body_ang_vel * torch.exp(-e_body_ang / cfg.std_body_ang_vel**2),
+        "motion_global_root_pos": dt * cfg.w_root_pos * torch.exp(-errors["root_pos"] / cfg.std_root_pos**2),
+        "motion_global_root_ori": dt * cfg.w_root_ori * torch.exp(-errors["root_ori"] / cfg.std_root_ori**2),
+        "motion_body_pos": dt * cfg.w_body_pos * torch.exp(-errors["body_pos"].mean(-1) / cfg.std_body_pos**2),
+        "motion_body_ori": dt * cfg.w_body_ori * torch.exp(-errors["body_ori"].mean(-1) / cfg.std_body_ori**2),
+        "motion_body_lin_vel": dt * cfg.w_body_lin_vel * torch.exp(-errors["body_lin"].mean(-1) / cfg.std_body_lin_vel**2),
+        "motion_body_ang_vel": dt * cfg.w_body_ang_vel * torch.exp(-errors["body_ang"].mean(-1) / cfg.std_body_ang_vel**2),
         "action_rate_l2": dt * cfg.w_action_rate * action_rate,
         "joint_limit": dt * cfg.w_joint_limit * joint_limit,
     }
@@ -292,25 +331,23 @@ def tracking_reward_terms(
         if not neck_joint_ids or ref_joint_pos is None:
             raise ValueError("Neck position reward requires neck joint IDs and reference positions")
         terms["motion_neck_pos"] = dt * cfg.w_neck_pos * joint_tracking_error_exp(
-            _selected_joints(joint_pos, neck_joint_ids), _selected_joints(ref_joint_pos, neck_joint_ids), cfg.std_neck_pos,
+            _select_scalars(joint_pos, neck_joint_ids), _select_scalars(ref_joint_pos, neck_joint_ids), cfg.std_neck_pos,
         )
     if cfg.w_neck_vel:
         if not neck_joint_ids or joint_vel is None or ref_joint_vel is None:
             raise ValueError("Neck velocity reward requires joint velocities and reference velocities")
         terms["motion_neck_vel"] = dt * cfg.w_neck_vel * joint_tracking_error_exp(
-            _selected_joints(joint_vel, neck_joint_ids), _selected_joints(ref_joint_vel, neck_joint_ids), cfg.std_neck_vel,
+            _select_scalars(joint_vel, neck_joint_ids), _select_scalars(ref_joint_vel, neck_joint_ids), cfg.std_neck_vel,
         )
     if cfg.w_foot_pos or cfg.w_foot_ori:
         if len(foot_body_ids) != 2 or len(set(foot_body_ids)) != 2:
             raise ValueError("Foot tracking rewards require the two tracked foot body IDs")
         if cfg.w_foot_pos:
-            terms["motion_foot_pos"] = dt * cfg.w_foot_pos * foot_position_tracking_exp(
-                _selected_bodies(robot_body_pos_w, foot_body_ids), _selected_bodies(rel_pos, foot_body_ids), cfg.std_foot_pos,
-            )
+            foot_errors = _select_scalars(errors["body_pos"], foot_body_ids)
+            terms["motion_foot_pos"] = dt * cfg.w_foot_pos * _mean_foot_kernels(foot_errors, cfg.std_foot_pos)
         if cfg.w_foot_ori:
-            terms["motion_foot_ori"] = dt * cfg.w_foot_ori * foot_orientation_tracking_exp(
-                _selected_bodies(robot_body_quat_w, foot_body_ids), _selected_bodies(rel_quat, foot_body_ids), cfg.std_foot_ori,
-            )
+            foot_errors = _select_scalars(errors["body_ori"], foot_body_ids)
+            terms["motion_foot_ori"] = dt * cfg.w_foot_ori * _mean_foot_kernels(foot_errors, cfg.std_foot_ori)
     if cfg.w_ankle_action_second_diff:
         if len(ankle_joint_ids) != len(KHAN_ANKLE_JOINTS) or prev_prev_action is None or second_diff_valid is None:
             raise ValueError("Ankle action second-difference penalty requires four ankle IDs and valid action history")

@@ -21,6 +21,7 @@ from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.envs.state_io import StateIO
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
 from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.reference_timing import checkpoint_reference_timing
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -40,6 +41,7 @@ def main(ckpt: Path, clips: list[str], npz_dir: Path | None = None, out: Path = 
         robot=robot_spec.name, history_length=policy.cfg.history,
         observation_layout=policy.cfg.observation_layout,
         context_layout=checkpoint_context_layout(cfg),
+        reference_timing=checkpoint_reference_timing(cfg),
         foot_tracking=checkpoint_foot_tracking(cfg),
         action_noise_std=0.0, obs_noise=False, reset_noise=False, domain_randomization=False, sampling_mode="start",
         actuator_delay=False, reset_root_z_offset=cfg["env"].get("reset_root_z_offset"),
@@ -60,11 +62,20 @@ def main(ckpt: Path, clips: list[str], npz_dir: Path | None = None, out: Path = 
         rew_sum = torch.zeros(n, device=device)
         steps = torch.zeros(n, dtype=torch.long, device=device)
 
-        def snapshot() -> None:
+        def snapshot(frame: torch.Tensor) -> None:
             rob.append(io.read()[:, :io.nq].cpu().numpy())
-            ref.append(lib.ref_qpos_qvel(cmd.frame)[0].cpu().numpy())
+            ref.append(lib.ref_qpos_qvel(frame)[0].cpu().numpy())
 
-        snapshot()
+        snapshot(cmd.frame)
+        compute_reward = env.reward_manager.compute
+
+        def capture_step(dt):
+            reward = compute_reward(dt=dt)
+            # The scored frame and terminal pose still belong to this clip here.
+            snapshot(cmd.scored_frame)
+            return reward
+
+        env.reward_manager.compute = capture_step
         while alive.any():
             act = policy(obs["policy"], obs["goal"])
             obs, rew, term, tout, _ = env.step(act)
@@ -72,12 +83,8 @@ def main(ckpt: Path, clips: list[str], npz_dir: Path | None = None, out: Path = 
             steps += alive.long()
             done = (term | tout) & alive
             alive &= ~done
-            if alive.any():
-                snapshot()
-            if steps.max() > 20000:
-                break
         names = [lib.clips[i].name for i in range(n)]
-        lengths = steps.cpu().numpy()  # recorded frames = steps (the terminal/reset state is not recorded)
+        lengths = steps.cpu().numpy() + 1  # initial pose plus one per executed transition
         T = len(rob)
         robot_qpos, ref_qpos = np.stack(rob, 1), np.stack(ref, 1)
         for i in range(n):  # freeze frames after a clip's end so every row has the same length
@@ -87,10 +94,11 @@ def main(ckpt: Path, clips: list[str], npz_dir: Path | None = None, out: Path = 
         norm_return = (rew_sum / (max_r * steps.clamp(min=1))).cpu().numpy()
         np.savez_compressed(out, names=np.array(names), robot_qpos=robot_qpos[:, :T], ref_qpos=ref_qpos[:, :T], lengths=lengths, norm_return=norm_return,
                             robot=np.array(robot_spec.name), fps=np.array(1.0 / env.step_dt),
+                            reference_timing=np.array(lib.reference_timing),
                             policy_weights=np.array(policy.checkpoint_policy_weights),
                             policy_weights_requested=np.array(policy_weights))
         for i, nm in enumerate(names):
-            print(f"{nm:48s} steps {int(lengths[i]):5d}/{lib.clips[i].length}  return {float(norm_return[i]):.3f}")
+            print(f"{nm:48s} steps {lengths[i]-1:5d} frames {lib.clips[i].length}  return {float(norm_return[i]):.3f}")
         print("saved", out)
     finally:
         env.close()

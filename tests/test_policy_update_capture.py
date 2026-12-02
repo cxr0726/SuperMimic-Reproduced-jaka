@@ -123,18 +123,26 @@ def test_cpu_graph_flag_falls_back_and_preserves_update_and_ema_counts(tmp_path)
 @pytest.mark.parametrize("activation_checkpoint", [False, True])
 def test_actor_critic_graph_matches_eager_and_counts_every_call_once(tmp_path, activation_checkpoint):
     components = _components(tmp_path, "cuda:0")
+    library, buffer = components[-2:]
+    library.reference_timing = "post_step"
     eager = _trainer(components, capture=False, activation_checkpoint=activation_checkpoint)
     captured = _trainer(components, capture=True, activation_checkpoint=activation_checkpoint)
     wm_initial = copy.deepcopy(captured.wm.state_dict())
     phases = []
     for index in range(6):
+        # The captured graph sees interior starts during recording, a true clip
+        # end on its first replay, then interior starts again on the next.
+        if index == 4:
+            buffer.frame.copy_(library.clip_last[0] - captured.cfg.horizon)
+        elif index == 5:
+            buffer.frame.fill_(4)
         lr = 0. if index == 4 else captured.cfg.lr * (.5 if index == 5 else 1.)
         eager.set_lr(lr)
         captured.set_lr(lr)
         previous_actor = copy.deepcopy(captured.policy.state_dict())
         previous_critic = copy.deepcopy(captured.critic.state_dict())
-        expected = eager.update(components[-1])
-        actual = captured.update(components[-1])
+        expected = eager.update(buffer)
+        actual = captured.update(buffer)
         phases.append(captured._captured_update.phase)
         assert all(np.isfinite(value) for value in actual.values())
         for key in expected:

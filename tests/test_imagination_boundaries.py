@@ -9,6 +9,7 @@ from supermimic.data.replay_buffer import ReplayBuffer, StartBatch
 from supermimic.envs.mdp.motion_library import MotionLibrary
 from supermimic.envs.mdp.rewards import action_second_diff_l2
 from supermimic.imagination.compiled import REWARD_TERM_NAMES
+from supermimic.imagination.objective import gae_targets, policy_objective
 from supermimic.imagination.rollout import imagine
 from supermimic.policy.nets import Policy, PolicyCfg
 from supermimic.world_model.heads import analytic_observation
@@ -164,6 +165,55 @@ def test_imagination_reaches_last_frame_and_keeps_future_goal_padding():
     assert rollout.goals[:, 0].reshape(3, 4, 12)[:, :, 0].tolist() == [
         [1.0, 2.0, 3.0, 3.0], [2.0, 3.0, 3.0, 3.0], [3.0, 3.0, 3.0, 3.0],
     ]
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_post_step_actor_and_gae_keep_last_reward_and_only_bootstrap_interior(checkpoint):
+    library = _tiny_library()
+    library.reference_timing = "post_step"
+    library._ref[:, 2] = torch.arange(4)
+    heads = SimpleNamespace(anchor_index=0, root_error_features=lambda s, ref: s[:, :4])
+    state = library._ref[:2].clone()
+    start = StartBatch(
+        state, torch.zeros(2, 5), torch.tensor([0, 1]), torch.zeros(2, 1),
+        state.repeat(2, 1, 1), torch.zeros(2, 2, 1),
+    )
+    actor_bias = torch.tensor(0., requires_grad=True)
+
+    def actor(obs, goal):
+        return goal[:, :1] + actor_bias
+
+    def transition(s, a, prev, xi, ref):
+        reward = ref.root_pos_w[:, 2] + a.squeeze(-1)
+        obs = analytic_observation(s, a, xi, library.default_joint_pos)
+        terms = reward.expand(len(REWARD_TERM_NAMES), -1)
+        return s, reward, terms, torch.zeros_like(reward), obs, s[:, :7]
+
+    rollout = imagine(
+        SimpleNamespace(heads=heads), SimpleNamespace(cfg=SimpleNamespace()), library,
+        start, horizon=2, future_frames=4, obs_noise=False, step_fn=transition,
+        policy_forward_fn=actor, activation_checkpoint=checkpoint, validate_horizon=False,
+    )
+    # Each action uses the source goal, while its reward includes the reached reference.
+    torch.testing.assert_close(rollout.actions.squeeze(-1), torch.tensor([[0., 1.], [1., 2.]]))
+    torch.testing.assert_close(rollout.rewards, torch.tensor([[1., 3.], [3., 5.]]))
+    assert rollout.clip_end.tolist() == [False, True]
+    torch.testing.assert_close(rollout.survival[-1], torch.full((2,), 0.25))
+    horizon_value = torch.tensor([11., 19.], requires_grad=True)
+    gamma, lam = 0.9, 0.2
+    J = policy_objective(rollout, horizon_value, gamma)
+    torch.testing.assert_close(J, torch.tensor((1 + 3 + 0.5 * gamma * (3 + 5)
+                                                + gamma**2 * 0.25 * 11) / 2))
+    J.backward()
+    torch.testing.assert_close(horizon_value.grad, torch.tensor([gamma**2 * 0.25 / 2, 0.]))
+    torch.testing.assert_close(actor_bias.grad, torch.tensor(1 + 0.5 * gamma))
+
+    values = torch.stack((torch.zeros(2), torch.full((2,), 7.), horizon_value.detach()))
+    targets = gae_targets(rollout.rewards, rollout.dhat[1:], values, gamma, lam, rollout.clip_end)
+    expected_last = torch.tensor([3 + gamma * 0.5 * 11, 5.])
+    torch.testing.assert_close(targets[-1], expected_last)
+    torch.testing.assert_close(targets[0], rollout.rewards[0] + gamma * 0.5 * (
+        (1 - lam) * values[1] + lam * expected_last))
 
 
 @pytest.mark.parametrize("activation_checkpoint", [False, True])

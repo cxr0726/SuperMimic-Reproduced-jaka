@@ -1,6 +1,7 @@
 """A packed motion file must schedule all its clips, not one file-sized episode."""
 
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -34,12 +35,15 @@ def test_full_npz_parallelism_and_invalid_sources(tmp_path):
         benchmark.benchmark_source([packed(tmp_path, ["a", "a"])], 2)
 
 
-def test_packed_scene_enables_compact_without_changing_eval_protocol(tmp_path, monkeypatch):
+@pytest.mark.parametrize("saved_timing,expected", [(None, "post_step"), ("legacy", "legacy"), ("post_step", "post_step")])
+def test_packed_scene_enables_compact_without_changing_eval_protocol(tmp_path, monkeypatch, saved_timing, expected):
     policy = Policy(PolicyCfg(
         encoder_hidden=(8,), decoder_hidden=(8,), latent_dim=4,
         num_joints=27, num_tracked_bodies=15, goal_dim=155,
         history=5, future_frames=5, observation_layout="isaac_khan",
     ))
+    if saved_timing is not None:
+        policy.checkpoint_reference_timing = saved_timing
     path = packed(tmp_path, ["a", "b", "c"])
     captured = {}
 
@@ -59,6 +63,7 @@ def test_packed_scene_enables_compact_without_changing_eval_protocol(tmp_path, m
     assert not args.record_transitions and not args.domain_randomization
     assert not args.obs_noise and not args.reset_noise and args.action_noise_std == 0
     assert args.actuator_delay is False and args.reset_root_z_offset == .05
+    assert args.reference_timing == expected
 
 
 def test_packed_cli_rejects_ambiguous_npz_filters_before_loading_checkpoint(tmp_path):
@@ -69,3 +74,18 @@ def test_packed_cli_rejects_ambiguous_npz_filters_before_loading_checkpoint(tmp_
     with pytest.raises(ValueError, match="do not combine"):
         module.main(ckpt=tmp_path / "not_loaded.pt", library=tmp_path / "motions.pt",
                     npz_dir=tmp_path / "npz")
+
+
+def test_sharded_benchmarks_keep_timing_and_reject_mixing_historical_scores(tmp_path):
+    source = Path(__file__).resolve().parents[1] / "scripts/merge_benchmark_shards.py"
+    spec = importlib.util.spec_from_file_location("merge_benchmarks", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    results = [benchmark.ClipResult("clip", 5, 4, 1.0, False, -1)]
+    tagged, old, merged = (tmp_path / name for name in ("post_step.json", "old.json", "merged.json"))
+    benchmark.save_results(results, tagged, reference_timing="post_step")
+    benchmark.save_results(results, old)
+    module.main([tagged], out=merged)
+    assert json.loads(merged.read_text())["reference_timing"] == "post_step"
+    with pytest.raises(ValueError, match="single reference timing"):
+        module.main([tagged, old])

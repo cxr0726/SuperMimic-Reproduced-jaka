@@ -215,7 +215,8 @@ def test_dynamic_state_context_and_recorder_terminal_rows(num_joints):
     torch.testing.assert_close(xi[:, 0], torch.tensor([0.6, 0.9]))
     torch.testing.assert_close(xi[:, 1:1 + num_joints], env.scene["robot"].data.encoder_bias)
     torch.testing.assert_close(xi[:, -3:], torch.zeros(2, 3))
-    command = SimpleNamespace(frame=torch.tensor([0, 1]), library=SimpleNamespace(frame_clip=torch.tensor([0, 0])))
+    command = SimpleNamespace(frame=torch.tensor([0, 1]), library=SimpleNamespace(
+        frame_clip=torch.zeros(4, dtype=torch.long), transition_frame=lambda f: (f + 1).clamp_max(3)))
     env.command_manager = SimpleNamespace(get_term=lambda _name: command)
     action = torch.zeros(2, num_joints)
     env.action_manager = SimpleNamespace(action=action, get_term=lambda _name: SimpleNamespace(executed_raw=action))
@@ -223,18 +224,29 @@ def test_dynamic_state_context_and_recorder_terminal_rows(num_joints):
     env.reset_terminated = torch.tensor([True, False])
     recorder = ReplayRecorder(ReplayRecorderCfg(params={"capacity": 8, "foot_geom_regex": "foot", "com_body_name": "anchor"}), env)
     recorder.record_post_reset(torch.tensor([0, 1]))
-    recorder.record_pre_reset(torch.tensor([0]))
+    # Both envs complete one action; env 0 then falls, env 1 reaches a clean cutoff.
+    env.reset_buf = torch.zeros(2, dtype=torch.bool)
+    command.frame += 1
+    recorder.record_post_step()
+    recorder.record_pre_reset(torch.tensor([0, 1]))
     assert recorder.buffer.s.shape == (2, 8, 13 + 2 * num_joints)
     assert recorder.buffer.a.shape == (2, 8, num_joints)
     assert recorder.buffer.xi.shape == (2, 8, num_joints + 4)
-    assert bool(recorder.buffer.terminal[0, 1])
-    assert recorder.buffer.size == 2
+    assert recorder.buffer.terminal[:, :3].tolist() == [[False, False, True]] * 2
+    assert recorder.buffer.frame[:, :3].tolist() == [[0, 1, 2], [1, 2, 3]]
+    assert recorder.buffer.done[:, :3].tolist() == [[0., 0., 1.], [0., 0., 0.]]
+    assert recorder.buffer.size == 6
+    batch = recorder.buffer.sample_windows(32, 2)
+    assert not batch.done[0].any()
+    torch.testing.assert_close(batch.done[1], (batch.frame[0] == 0).float())
+    assert torch.equal(batch.frame[1], batch.frame[0] + 1)
     ids = torch.tensor([1])
-    recorder._write_rows(ids, torch.zeros(1))
+    recorder.record_post_reset(ids)
+    recorder._write_rows(ids)
     recorder.record_post_reset(ids)  # Manual reset skips record_pre_reset.
-    assert recorder.buffer.ep_counter.tolist() == [1, 1]
-    recorder._write_rows(ids, torch.zeros(1))
-    assert not recorder.buffer.window_mask(1)[1, 0]
+    assert recorder.buffer.ep_counter.tolist() == [1, 2]
+    recorder._write_rows(ids)
+    assert not recorder.buffer.window_mask(1)[1, 3]
 
 
 def test_khan_context_reads_waist_com_independently_of_base_anchor():

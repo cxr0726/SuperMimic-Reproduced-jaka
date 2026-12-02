@@ -24,6 +24,7 @@ from supermimic.imagination.policy_trainer import PolicyTrainer
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.observation_layout import goal_dimension
 from supermimic.policy.nets import Critic, Policy
+from supermimic.reference_timing import checkpoint_reference_timing
 from supermimic.robots.contracts import (
     robot_contract,
     robot_contract_differences,
@@ -251,6 +252,7 @@ class Trainer:
             SuperMimicEnvCfgArgs(
                 npz_files=[str(f) for f in files],
                 robot=cfg.robot,
+                reference_timing=cfg.env.reference_timing,
                 num_envs=cfg.env.num_envs,
                 future_frames=cfg.env.future_frames,
                 history_length=cfg.policy.history,
@@ -383,6 +385,7 @@ class Trainer:
             print(f"[INFO] actuator delay: {'ON' if delay_active else 'OFF'}, "
                   f"range=0..{cfg.env.actuator_delay_max_ms if delay_active else 0:g} ms; "
                   f"first control step immediate={cfg.env.delay_reset_first_step_no_delay}")
+            print(f"[INFO] reference timing: {cfg.env.reference_timing}")
             sampler_details = (f"window={cfg.env.return_horizon}, memory={cfg.env.return_memory}; "
                                if cfg.env.reset_sampler == "window_value" else "episode-start return EMA; ")
             print(f"[INFO] reset sampler: {cfg.env.reset_sampler}; {sampler_details}"
@@ -447,6 +450,8 @@ class Trainer:
             raise ValueError(f"Checkpoint robot {saved_robot!r} differs from {self.cfg.robot!r}")
         if ck["config"]["env"].get("reset_sampler", "legacy") != self.cfg.env.reset_sampler:
             raise ValueError("Changing the reset sampler requires a fresh run")
+        if checkpoint_reference_timing(ck["config"]) != self.cfg.env.reference_timing:
+            raise ValueError("Changing the reference timing requires a fresh run")
         saved_anchor = ck["config"].get("env", {}).get("anchor_obs", False)
         if saved_anchor != self.cfg.env.anchor_obs:
             raise ValueError(

@@ -228,6 +228,21 @@ def test_reset_sampler_selection_and_zero_cluster_ablation_reach_training_cli(pr
     assert cfg.env.ankle_action_second_diff_weight == -.02
 
 
+def test_server_reference_timing_for_fresh_and_historical_runs(project):
+    args = ("--dry-run", "--reference-timing", "post_step")
+    fresh = parse_config(run_launcher(project, *args).stdout)
+    resolve_training_observations(fresh)
+    assert fresh.env.reference_timing == "post_step"
+
+    inherited = parse_config(run_launcher(project, "--dry-run").stdout)
+    historical = {"robot": "khan_mini", "env": {}}
+    resolve_training_observations(inherited, checkpoint_config=historical)
+    assert inherited.env.reference_timing == "legacy"
+    explicit = parse_config(run_launcher(project, *args).stdout)
+    with pytest.raises(ValueError, match="reference timing"):
+        resolve_training_observations(explicit, checkpoint_config=historical)
+
+
 def test_party_sampler_is_opt_in_and_resolves_its_own_defaults(project):
     result = run_launcher(project, "--dry-run", "--reset-sampler", "partymimic")
     assert result.returncode == 0, result.stderr

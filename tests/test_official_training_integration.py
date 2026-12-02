@@ -68,7 +68,7 @@ def _trainer(tmp_path, *, actor_noise=True, checkpoint_config=None):
         sampleable_bins=torch.ones(4, dtype=torch.bool),
         cfg=SimpleNamespace(sampling_mode="return"),
         library=SimpleNamespace(frame_clip=torch.zeros(100, dtype=torch.long),
-                                last_frame_of=last_frame_of),
+                                last_frame_of=last_frame_of, transition_frame=lambda f: (f + 1).clamp_max(99)),
     )
     trainer.command.window_sampler_state_dict = MethodType(
         MultiClipMotionCommand.window_sampler_state_dict, trainer.command)
@@ -250,11 +250,13 @@ class _TailPhysics(_Physics):
 
     def __init__(self, trainer):
         super().__init__(trainer)
+        self.cmd.cfg.reference_timing = "legacy"
         self.cmd.frame = torch.tensor([99, 98, 99])
         self.cmd.clip_end = torch.zeros(3, dtype=torch.bool)
         self.cmd.library = SimpleNamespace(
             frame_clip=torch.arange(200) // 100,
             last_frame_of=lambda frames: torch.where(frames < 100, 99, 199),
+            reference_timing="legacy", transition_frame=lambda f: f,
         )
         self.cmd._log_step_rewards = lambda advance: None
         self.cmd._refresh_ref = lambda: None

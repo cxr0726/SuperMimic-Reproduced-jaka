@@ -29,9 +29,9 @@ def test_robot_observation_reward_dr_and_solver_contract(anchor_obs, randomized)
                "domain_randomization": randomized, "obs_noise": randomized,
                "reset_noise": randomized}
     g1 = make_env_cfg(SuperMimicEnvCfgArgs(**options))
-    # Explicit paper mode retains the previous robot-neutral observation path.
+    # Compare both robots using the same historical tracking and observation rules.
     khan = make_env_cfg(SuperMimicEnvCfgArgs(**options, robot="khan_mini",
-                                           observation_layout="supermimic"))
+                                           observation_layout="supermimic", reference_timing="legacy"))
     assert tuple(khan.observations) == tuple(g1.observations) == ("policy", "goal")
     for name in khan.observations:
         assert asdict(khan.observations[name]) == asdict(g1.observations[name])
@@ -231,7 +231,9 @@ def test_explicit_world_model_width_and_g1_default():
     resolve_training_observations(cfg)
     assert cfg.world_model.hidden == (256, 128)
     with pytest.raises(ValueError, match="Checkpoint WM hidden layers"):
-        resolve_training_observations(cfg, checkpoint_config={"world_model": {"hidden": [1024] * 3}})
+        resolve_training_observations(cfg, checkpoint_config={
+            "env": {"reference_timing": cfg.env.reference_timing}, "world_model": {"hidden": [1024] * 3},
+        })
 
 
 @pytest.mark.parametrize("requested,saved", [("g1", "khan_mini"), ("khan_mini", "g1"), ("khan_mini", None)])

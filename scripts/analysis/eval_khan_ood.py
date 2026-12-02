@@ -42,6 +42,8 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
         episode_length_s=1e5, action_noise_std=0, obs_noise=False, reset_noise=False,
         domain_randomization=False, sampling_mode="start", record_transitions=False, seed=0,
         actuator_delay=False, reset_root_z_offset=reset_root_z_offset,
+        reference_timing=policy.checkpoint_reference_timing,
+        context_layout=policy.checkpoint_context_layout, foot_tracking=policy.checkpoint_foot_tracking,
     )
     cfg = make_env_cfg(args)
     cfg.auto_reset = False
@@ -57,10 +59,10 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
         obs, _ = env.reset()
         frame_count = lib.clips[0].length
         initial_frame_offset = int(cmd.frame[0] - lib.clip_start[0])
-        # clip_end is latched by the command update and observed by the next
-        # termination check. Current reset(dt=0) starts at frame0; older source
-        # advanced to frame1 during reset. Retain the actual repository protocol.
-        expected_steps = frame_count + 1 - initial_frame_offset
+        # Historical Khan episodes executed two extra transitions at clip end.
+        expected_steps = frame_count - 1 - initial_frame_offset
+        if lib.reference_timing == "legacy":
+            expected_steps += 2
         max_reward = env.step_dt * sum(max(0., term.weight) for term in cfg.rewards.values())
         alternate_velocity = None
         if velocity_reference is not None:
@@ -84,19 +86,21 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
             reward = original_compute(dt=dt)
             gravity = env.scene["robot"].data.gravity_vec_w
             actual_gz = quat_apply_inverse(cmd.robot_root_quat_w, gravity)[:, 2]
-            ref_gz = quat_apply_inverse(cmd.root_quat_w, gravity)[:, 2]
-            ref_qpos, ref_qvel = lib.ref_qpos_qvel(cmd.frame)
+            frame = cmd.scored_frame
+            ref_qpos, ref_qvel = lib.ref_qpos_qvel(frame)
+            ref_gz = quat_apply_inverse(ref_qpos[:, 3:7], gravity)[:, 2]
+            ref_height = ref_qpos[:, 2] + env.scene.env_origins[:, 2]
             capture.update(
                 state=cpu(io.read())[0], reference=cpu(ref_qpos)[0],
-                reference_qvel=cpu(ref_qvel)[0], frame=int(cmd.frame[0]),
-                height_error_at_check=float((cmd.robot_root_pos_w[:, 2]-cmd.root_pos_w[:, 2]).abs()[0]),
+                reference_qvel=cpu(ref_qvel)[0], frame=int(frame[0]),
+                height_error_at_check=float((cmd.robot_root_pos_w[:, 2]-ref_height).abs()[0]),
                 tilt_error_at_check=float((actual_gz-ref_gz).abs()[0]),
                 terms=cpu(env.reward_manager.term_rewards)[0],
                 overflow=int(env.sim.data.overflow[0]),
             )
             if alternate_velocity is not None:
                 actual = cpu(cmd.robot_body_lin_vel_w)[0]
-                source = cpu(cmd.body_lin_vel_w)[0]
+                source = cpu(lib.bodies(frame).lin_vel_w)[0]
                 original = .02*np.exp(-np.mean(np.sum((actual-source)**2, axis=-1)))
                 index = list(env.reward_manager.active_terms).index("motion_body_lin_vel")
                 np.testing.assert_allclose(original, capture["terms"][index], atol=1e-7)
@@ -170,6 +174,8 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
             "name": path.stem, "mode": mode, "frames": frame_count, "steps": steps,
             "fps": 1/env.step_dt, "source_motion_duration_s": (frame_count-1)*env.step_dt,
             "benchmark_expected_steps": expected_steps,
+            "reference_timing": lib.reference_timing,
+            "max_step_reward": max_reward,
             "executed_duration_s": steps*env.step_dt, "completion_fraction": steps/expected_steps,
             "failed": first_failure >= 0, "first_failure_step": first_failure,
             "first_failure_time_s": first_failure*env.step_dt if first_failure >= 0 else None,
@@ -188,7 +194,11 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
             "overflow_bits_or": int(np.bitwise_or.reduce([t["overflow"] for t in trace])),
             "initial_reference_frame_offset": initial_frame_offset,
             "auto_reset": False, "reference_pairing": "Exact reward-time reference; post-integration robot",
-            "termination_note": "Checks retain normal mjlab 0.005s derived-kinematics lag; no extra forward",
+            "termination_note": (
+                "Post-step scoring refreshes kinematics at the integrated pose before the checks."
+                if lib.reference_timing == "post_step" else
+                "Legacy checks retain the final physics substep's 0.005 s kinematics lag."
+            ),
         }
         if alternate_velocity is not None:
             result["velocity_only_counterfactual"] = {
@@ -209,6 +219,7 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
             prefix.with_suffix(".npz"), names=np.array([path.stem]),
             robot_qpos=poses[None], ref_qpos=references[None], lengths=np.array([len(poses)]),
             fps=np.array(1/env.step_dt), robot=np.array("khan_mini"), mode=np.array(mode),
+            reference_timing=np.array(lib.reference_timing),
             norm_return=np.array([norm_return]), failed=np.array([first_failure>=0]),
             failure_steps=np.array([first_failure]), trace_xy_error=xy_error[None],
             trace_joint_rmse=joint_rmse[None], reference_frames=np.array(reference_frames)[None],
@@ -250,7 +261,9 @@ def main(ckpt: Path, npz_dir: Path, out_dir: Path, device: str = "cuda:0",
         "evaluation_script_sha256": sha256(Path(__file__)),
         "motion_sha256": {str(p.resolve()): sha256(p) for p in files},
         "protocol": {"num_envs_per_motion": 1, "seed": 0, "noise": False,
-                     "domain_randomization": False, "foot_friction": 1., "max_step_reward": .112,
+                     "domain_randomization": False, "foot_friction": 1.,
+                     "reference_timing": policy.checkpoint_reference_timing,
+                     "max_step_reward": rows[0]["benchmark"]["max_step_reward"],
                      "auto_reset": False, "root_height_threshold": .25, "root_tilt_threshold": .8},
         "clips": rows,
     }

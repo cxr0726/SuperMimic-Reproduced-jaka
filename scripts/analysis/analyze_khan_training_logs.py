@@ -155,12 +155,15 @@ def main():
                 raise ValueError(f"Inconsistent motion count in {benchmark_path}")
             total_frames = sum(clip["frames"] for clip in clips)
             total_steps = sum(clip["steps"] for clip in clips)
+            # Untagged historical reports used the frame count as denominator.
+            offset = 1 if benchmark.get("reference_timing") == "post_step" else 0
+            planned_steps = total_frames - offset * len(clips)
             for clip in clips:
                 benchmark_rows.append({
                     "iteration": iteration,
                     **{key: clip[key] for key in
                        ("name", "frames", "steps", "norm_return", "failed", "fail_step")},
-                    "completion_fraction": clip["steps"] / clip["frames"],
+                    "completion_fraction": clip["steps"] / (clip["frames"] - offset),
                     **{f"reward/{key}": value for key, value in (clip.get("terms") or {}).items()},
                 })
             entry["benchmark_path"] = str(benchmark_path)
@@ -168,8 +171,8 @@ def main():
             entry["benchmark_extended"] = {
                 "total_frames": total_frames,
                 "total_executed_steps": total_steps,
-                "completion_fraction": total_steps / max(total_frames, 1),
-                "full_clip_weighted_return": sum(c["norm_return"] * c["steps"] for c in clips) / max(total_frames, 1),
+                "completion_fraction": total_steps / max(planned_steps, 1),
+                "full_clip_weighted_return": sum(c["norm_return"] * c["steps"] for c in clips) / max(planned_steps, 1),
                 "failed_clip_names": [c["name"] for c in clips if c["failed"]],
             }
         else:
@@ -180,11 +183,12 @@ def main():
         if recheck_path.exists():
             recheck = json.loads(recheck_path.read_text())
             recheck_clips = recheck["clips"]
+            offset = 1 if recheck.get("reference_timing") == "post_step" else 0
             entry["benchmark_recheck"] = {
                 "path": str(recheck_path),
                 "summary": recheck["summary"],
                 "completion_fraction": sum(c["steps"] for c in recheck_clips)
-                / sum(c["frames"] for c in recheck_clips),
+                / sum(c["frames"] - offset for c in recheck_clips),
                 "successful_clip_names": [c["name"] for c in recheck_clips if not c["failed"]],
             }
         checkpoints.append(entry)
@@ -226,8 +230,8 @@ def main():
             "stages": "Interval endpoint inclusivity is recorded per row; adjacent stage summaries share their boundary event.",
             "benchmark_mean": "Original benchmark arithmetic mean of per-clip normalized return; each clip starts at its first frame, no noise/DR, and ends at training termination or clip end.",
             "benchmark_step_weighted": "Original benchmark sum(clip.norm_return * clip.steps) / sum(clip.steps), using executed steps rather than full reference lengths.",
-            "completion_fraction": "Additional diagnostic sum(executed clip steps) / sum(full clip frame counts), retaining the original benchmark's frame/step convention.",
-            "full_clip_weighted_return": "Additional diagnostic sum(clip.norm_return * clip.steps) / sum(full clip frame counts); not a replacement for the original benchmark metric.",
+            "completion_fraction": "Executed steps divided by the sum of per-clip denominators. Each N-frame clip contributes N-1 in post_step evaluations and N in historical reports.",
+            "full_clip_weighted_return": "Sum of clip.norm_return * clip.steps divided by the same denominator as completion_fraction.",
         },
     }
     (output_dir / "tensorboard_analysis.json").write_text(
@@ -298,7 +302,7 @@ def main():
         failed = [row for row in benchmark_rows
                   if row["iteration"] == ck["iteration"] and row["failed"]]
         locations = "; ".join(
-            f"{row['name']} at step {row['steps']}/{row['frames']}" for row in failed
+            f"{row['name']} at step {row['steps']} ({row['frames']} reference frames)" for row in failed
         ) or "none"
         report.append(f"- {ck['iteration']}: {locations}")
     rechecked = [ck for ck in checkpoints if "benchmark_recheck" in ck]
@@ -319,8 +323,8 @@ def main():
         "", ("Per-motion scores, failure positions and reward terms are in `benchmark_per_clip.csv`. "
          "All available TensorBoard scalar events are exported to `tensorboard_scalars.csv`; "
          "checkpoint configuration, differences, finite-tensor checks and stage statistics are in `tensorboard_analysis.json`."), "",
-        ("`completion_fraction` and `full_clip_weighted_return` are additional diagnostics using full reference lengths. "
-         "They retain the repository frame/step convention and do not change the original benchmark scores."), "",
+        ("The denominators for `completion_fraction` and `full_clip_weighted_return` use N−1 transitions "
+         "for each N-frame post_step clip. Historical reports use N frames."), "",
         "![Training curves](training_curves.png)", "",
         "![Imagined reward components](imagined_reward_components.png)", "",
     ])

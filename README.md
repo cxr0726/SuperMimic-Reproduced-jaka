@@ -169,13 +169,24 @@ features, returns, failure rates and actual reset counts are restored together.
 The sampler contract fingerprints the reference contents as well as bin layout.
 Resume inherits the saved algorithm and parameters; switching algorithms
 requires a new run. TensorBoard records both per-cluster probabilities and
-cumulative actual reset shares. Replay sampling and learner settings are unchanged.
+cumulative actual reset shares.
+
+On `codex/khan-party-poststep`, fresh Khan training uses the PartyMimic
+control-step convention. At source frame `f` the actor takes its action.
+The physical or imagined next state is scored against `f+1`. Reaching the
+inclusive final frame earns the last reward and ends the clip in that step.
+An N-frame clip played from frame zero therefore has N−1 transitions. Replay
+action rows carry the source frame. An imagined window ending exactly at the
+clip boundary uses zero continuation for both the actor and critic targets.
+Earlier 32-step windows retain their critic bootstrap. Evaluation reads the
+timing from the checkpoint; older checkpoints without the field use `legacy`.
 
 ```bash
 bash scripts/training/train_khan_compact_server.sh \
   --library data/pt/khan_combined_8452_compact_optimized.pt \
-  --run-name khan_party1024_optimized_no_seconddiff_partyreset_4096 \
-  --no-ankle-action-second-diff \
+  --run-name khan_8452_adam_drv4_delay20_sharedfeet_partywm1024_optimized_no_seconddiff_partyreset_poststep_4096 \
+  --num-envs 4096 --reference-timing post_step --optimizer adam \
+  --wm-representation partymimic --no-ankle-action-second-diff \
   --reset-sampler partymimic --reset-diversity-clusters 24 \
   --reset-cluster-power 0 --reset-failure-share 0.3
 ```

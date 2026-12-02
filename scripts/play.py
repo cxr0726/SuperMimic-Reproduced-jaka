@@ -24,6 +24,7 @@ from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
 from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.reference_timing import checkpoint_reference_timing
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -62,6 +63,7 @@ def main(
         history_length=policy.cfg.history,
         observation_layout=policy.cfg.observation_layout,
         context_layout=checkpoint_context_layout(cfg),
+        reference_timing=checkpoint_reference_timing(cfg),
         foot_tracking=checkpoint_foot_tracking(cfg),
         episode_length_s=1.0e5,
         action_noise_std=0.0,

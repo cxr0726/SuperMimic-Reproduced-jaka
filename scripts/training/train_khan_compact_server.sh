@@ -17,6 +17,7 @@ LEARNER_FUSION=1
 REPLAY_SAMPLING=''
 OPTIMIZER=adam
 WM_REPRESENTATION=''
+REFERENCE_TIMING=''
 RESET_SAMPLER=''
 RESET_DIVERSITY_CLUSTERS=''
 RESET_CLUSTER_POWER=''
@@ -70,7 +71,7 @@ Use --reset-sampler legacy for the earlier sampler.
 Omitted sampler settings inherit the saved values on resume. This branch uses
 WM input running normalization + LayerNorm/GELU, analytic soft termination,
 actor obs/goal running normalization, Actor/Critic LayerNorm/GELU and critic upper bounds (11.2 by default).
-Bootstrap successors are clamped to the source clip; physical reset timing is unchanged.
+Fresh Khan training scores the next reference frame and ends upon reaching the last frame.
 Reference FK compilation is opt-in;
 its effect on total training throughput depends on the target GPU.
 
@@ -101,6 +102,7 @@ Options:
   --replay-sampling MODE    cdf (default) or multinomial; same legal-pair distribution
   --optimizer MODE          adam (default) or muon; selects WM, Actor and Critic together
   --wm-representation MODE  partymimic or legacy; fresh runs use partymimic, resumes inherit the checkpoint
+  --reference-timing MODE   post_step (fresh Khan default) or legacy; resumes inherit checkpoint
   --reset-sampler MODE       window_value (fresh default), partymimic or legacy; resumes inherit checkpoint
   --reset-diversity-clusters N  Party motion clusters (when enabled: 24); 0 disables cluster balancing
   --reset-cluster-power FLOAT   Party cluster mass exponent in [0,1] (when enabled: 0)
@@ -134,6 +136,7 @@ while (($#)); do
             need_value "$@"
             [[ "$2" == partymimic || "$2" == legacy ]] || die '--wm-representation expects partymimic or legacy'
             WM_REPRESENTATION="$2"; shift 2 ;;
+        --reference-timing) need_value "$@"; REFERENCE_TIMING="$2"; shift 2 ;;
         --reset-sampler) need_value "$@"; RESET_SAMPLER="$2"; shift 2 ;;
         --reset-diversity-clusters) need_value "$@"; RESET_DIVERSITY_CLUSTERS="$2"; shift 2 ;;
         --reset-cluster-power) need_value "$@"; RESET_CLUSTER_POWER="$2"; shift 2 ;;
@@ -170,6 +173,7 @@ while (($#)); do
     esac
 done
 
+[[ -z "$REFERENCE_TIMING" || "$REFERENCE_TIMING" == post_step || "$REFERENCE_TIMING" == legacy ]] || die '--reference-timing must be post_step or legacy'
 positive_integer "$NUM_ENVS" || die '--num-envs must be a positive integer'
 [[ -z "$RESET_SAMPLER" || "$RESET_SAMPLER" == partymimic || "$RESET_SAMPLER" == window_value || "$RESET_SAMPLER" == legacy ]] || \
     die '--reset-sampler must be partymimic, window_value or legacy'
@@ -272,6 +276,9 @@ fi
 if [[ -n "$REPLAY_SAMPLING" ]]; then
     command+=(--replay-sampling "$REPLAY_SAMPLING")
 fi
+if [[ -n "$REFERENCE_TIMING" ]]; then
+    command+=(--env.reference-timing "$REFERENCE_TIMING")
+fi
 if [[ -n "$WM_REPRESENTATION" ]]; then
     command+=(--world-model.state-spec.representation "$WM_REPRESENTATION")
 fi
@@ -309,7 +316,7 @@ else
 fi
 printf '[INFO] Khan observations: future/history 5/5; goal 155; policy 465; activation recomputation: OFF\n'
 printf '[INFO] Actor hidden defaults: encoder 1024/512/256; decoder 2048/1024/512/256; EMA decay 0.995; training uses live, inference auto-selects EMA\n'
-printf '[INFO] Actor/Critic hidden blocks: Linear -> LayerNorm -> GELU; bootstrap successor: source-clip clamped\n'
+printf '[INFO] Reference timing: %s\n' "${REFERENCE_TIMING:-post_step for fresh Khan, saved timing on resume}"
 printf '[INFO] Fresh Khan reset default: window_value sampler; horizon 20; memory 256; PartyMimic cluster/failure allocation is opt-in\n'
 printf '[INFO] PartyMimic defaults when enabled: clusters 24; cluster power 0; failure share 0.3\n'
 printf '[INFO] Reset sampler selection: %s; clusters=%s; cluster power=%s; failure share=%s; auto settings resolve in TrainConfig and inherit checkpoint values on resume\n' \

@@ -225,7 +225,7 @@ def _assert_reward_parity(env, *, foot_tracking):
         # Supply the existing tracked-body result: reward, including the feet,
         # must not require a second forward-kinematics evaluation.
         bodies = heads.robot_bodies(state)
-        reference = reference_at(command.library, command.frame)
+        reference = reference_at(command.library, command.scored_frame)
         terms = heads.reward(state, env.action_manager.action, env.action_manager.prev_action,
                              reference, bodies=bodies)
         assert set(terms) == {*env.cfg.rewards, "total"}

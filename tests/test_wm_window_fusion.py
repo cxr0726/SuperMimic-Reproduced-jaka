@@ -190,7 +190,10 @@ class _Reference:
 
 
 @pytest.mark.parametrize("full_window", [False, True])
-def test_trainer_selects_full_or_step_compile_and_keeps_reference_alignment(monkeypatch, full_window):
+@pytest.mark.parametrize("reference_timing", ["legacy", "post_step"])
+def test_trainer_selects_full_or_step_compile_and_keeps_reference_alignment(
+    monkeypatch, full_window, reference_timing,
+):
     torch.manual_seed(27)
     model = _model(torch.float32, termination="learned", normalized=True)
     inputs = _window(model, torch.float32)
@@ -204,11 +207,22 @@ def test_trainer_selects_full_or_step_compile_and_keeps_reference_alignment(monk
         return fn
 
     monkeypatch.setattr(torch, "compile", compile_spy)
-    trainer = WorldModelTrainer(model, _Reference(pos, quat), WMTrainerCfg(
+    # Each column has its own contiguous clip, with one more state than actions.
+    # Put the oracle reference at the scored end of each transition.
+    def clip_table(ref):
+        extra = ref[:1].flip([1])
+        rows = (extra, ref) if reference_timing == "post_step" else (ref, extra)
+        return torch.cat(rows).transpose(0, 1)
+
+    reference = _Reference(clip_table(pos), clip_table(quat))
+    reference.reference_timing = reference_timing
+    reference.transition_frame = lambda f: f + 1
+    trainer = WorldModelTrainer(model, reference, WMTrainerCfg(
         compile="default", compile_full_window=full_window,
     ))
-    window = WindowBatch(states, actions, actions, xi, torch.zeros_like(done), done,
-                         torch.arange(done.numel()).reshape(done.shape))
+    k, n = done.shape
+    source_frames = torch.arange(k)[:, None] + (k + 1) * torch.arange(n)[None, :]
+    window = WindowBatch(states, actions, actions, xi, torch.zeros_like(done), done, source_frames)
     actual, actual_metrics = trainer.loss_on(window)
     torch.testing.assert_close(actual, expected)
     for key in actual_metrics:

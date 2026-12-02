@@ -59,6 +59,7 @@ def main() -> None:
         raise RuntimeError("Evaluation imported robot assets outside the revision snapshot")
     ck = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cfg = ck["config"]
+    reference_timing = cfg["env"].get("reference_timing") or "legacy"
     robot = get_robot_spec(cfg.get("robot", "g1"))
     if robot.name != "khan_mini":
         raise ValueError("This asset export currently supports Khan only")
@@ -75,7 +76,9 @@ def main() -> None:
         raise ValueError(f"Nonfinite checkpoint parameters: {finite}")
     from supermimic.envs.mdp.rewards import TrackingRewardCfg
 
-    reward_cfg = asdict(TrackingRewardCfg.for_joint_names(robot.joint_names))
+    reward_cfg = ck["robot_contract"].get("reward_config") or asdict(
+        TrackingRewardCfg.for_joint_names(robot.joint_names)
+    )
     max_reward = reward_cfg["dt"] * sum(max(0.0, value) for key, value in reward_cfg.items() if key.startswith("w_"))
     model = robot.load_model()
     waist = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "waist_yaw_Link_45_collision")
@@ -91,6 +94,7 @@ def main() -> None:
         "num_envs": min(args.num_envs, len(files)), "device": args.device,
         "protocol": {"seed": 0, "noise": False, "domain_randomization": False,
                      "actuator_delay": False,
+                     "reference_timing": reference_timing,
                      "reset_root_z_offset": cfg["env"].get("reset_root_z_offset"),
                      "foot_friction": 1.0, "start_frame": 0, "one_episode_per_clip": True,
                      "max_step_reward": max_reward},
@@ -105,6 +109,8 @@ def main() -> None:
     print(f"Checkpoint {manifest['iteration']} | revision {commit} | anchor {robot.anchor_body} | "
           f"tracked {len(robot.tracked_bodies)} | layout {layout} | max reward {max_reward}", flush=True)
     policy, cfg = load_policy_from_checkpoint(args.ckpt, args.device)
+    if getattr(policy, "checkpoint_reference_timing", "legacy") != reference_timing:
+        raise ValueError("The snapshot cannot evaluate this checkpoint's reference timing")
     kwargs = {
         "device": args.device, "num_envs": args.num_envs,
         "future_frames": cfg["env"]["future_frames"], "anchor_obs": cfg["env"].get("anchor_obs", False),
@@ -116,17 +122,24 @@ def main() -> None:
         kwargs["reset_root_z_offset"] = cfg["env"].get("reset_root_z_offset")
     started = time.monotonic()
     results = run_benchmark(policy, files, **kwargs)
-    save_results(results, args.out)
+    if "reference_timing" in inspect.signature(save_results).parameters:
+        save_results(results, args.out, reference_timing=reference_timing)
+    else:
+        save_results(results, args.out)
     summary = summarize(results)
     frames = sum(clip.frames for clip in results)
     steps = sum(clip.steps for clip in results)
+    # Preserve the frame-based historical metric for archived source revisions.
+    offset = 1 if reference_timing == "post_step" else 0
+    expected = frames - offset * len(results)
     assert len(results) == len(files) == len({clip.name for clip in results})
     assert summary["failed"] == sum(clip.failed for clip in results)
     for clip in results:
-        # Current reset starts at frame 0; clip_end is observed by the next
-        # termination check, so a complete episode may execute frames+1 steps.
-        # Older snapshots started at frame 1 and executed frames steps.
-        assert 0 < clip.steps <= clip.frames + 1
+        if reference_timing == "post_step":
+            assert 0 < clip.steps <= clip.frames - 1
+            assert clip.failed or clip.steps == clip.frames - 1
+        else:
+            assert 0 < clip.steps <= clip.frames + 1
         assert clip.fail_step == (clip.steps if clip.failed else -1)
         assert math.isfinite(clip.norm_return)
         assert all(math.isfinite(value) for value in clip.terms.values())
@@ -138,19 +151,19 @@ def main() -> None:
         "wall_time_s": time.monotonic() - started,
         "clips": len(results), "failed": summary["failed"],
         "total_frames": frames, "total_executed_steps": steps,
-        "completion_fraction": steps / frames,
+        "completion_fraction": steps / expected,
         "mean_norm_return": sum(clip.norm_return for clip in results) / len(results),
         "step_weighted_norm_return": sum(clip.norm_return * clip.steps for clip in results) / steps,
-        "full_clip_weighted_return": sum(clip.norm_return * clip.steps for clip in results) / frames,
+        "full_clip_weighted_return": sum(clip.norm_return * clip.steps for clip in results) / expected,
         "failed_clips": [{"name": clip.name, "fail_step": clip.fail_step,
                           "fail_time_s": clip.fail_step * reward_cfg["dt"],
-                          "completion_fraction": clip.steps / clip.frames}
+                          "completion_fraction": clip.steps / (clip.frames - offset)}
                          for clip in results if clip.failed],
     }
     args.out.with_suffix(".validation.json").write_text(json.dumps(validation, indent=2) + "\n")
     print(f"{len(results)} clips | failed {summary['failed']} | mean norm return "
           f"{summary['mean_norm_return']:.6f} | step-weighted {summary['step_weighted_norm_return']:.6f}")
-    print(f"Completion fraction: {steps / frames:.6%}")
+    print(f"Completion fraction: {steps / expected:.6%}")
     print("saved", args.out)
 
 

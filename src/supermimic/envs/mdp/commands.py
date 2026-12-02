@@ -21,17 +21,14 @@ from typing import TYPE_CHECKING, Literal
 import torch
 from mjlab.managers import CommandTerm, CommandTermCfg
 from mjlab.utils.lab_api.math import (
-    quat_apply,
     quat_error_magnitude,
     quat_from_euler_xyz,
-    quat_inv,
     quat_mul,
     sample_uniform,
-    yaw_quat,
 )
 
 from supermimic.envs.mdp.motion_clusters import build_motion_clusters, motion_reference_digest
-from supermimic.envs.mdp.motion_library import MotionLibrary
+from supermimic.envs.mdp.motion_library import MotionLibrary, RefBodies, RefState
 from supermimic.envs.mdp.party_reset_sampling import PartyResetSampler, PartyResetSamplerCfg
 from supermimic.envs.mdp.reset_sampling import (
     ResetEpisodeDiagnostics,
@@ -40,6 +37,8 @@ from supermimic.envs.mdp.reset_sampling import (
     mean_reward_continuation,
     update_bin_returns,
 )
+from supermimic.envs.mdp.rewards import body_tracking_errors, reanchor_reference
+from supermimic.reference_timing import ReferenceTiming
 
 if TYPE_CHECKING:
     from mjlab.entity import Entity
@@ -65,7 +64,7 @@ class MultiClipMotionCommand(CommandTerm):
         self.library = MotionLibrary(
             cfg.npz_files, cfg.body_names, default_joint_pos, device=self.device, bin_frames=cfg.bin_frames,
             compact=cfg.compact_library, store_dtype=torch.float16 if cfg.library_fp16 else torch.float32,
-            reference_fk_compile=cfg.reference_fk_compile,
+            reference_fk_compile=cfg.reference_fk_compile, reference_timing=cfg.reference_timing,
             robot_name=cfg.robot_name, root_body_name=cfg.root_body_name,
             joint_names=self.robot.joint_names,
             merge_short_tail_bins=cfg.merge_short_tail_bins,
@@ -79,9 +78,6 @@ class MultiClipMotionCommand(CommandTerm):
         self.frame = torch.zeros(n, dtype=torch.long, device=self.device)
         self.clip_end = torch.zeros(n, dtype=torch.bool, device=self.device)
         self._refresh_ref()
-        self.body_pos_relative_w = torch.zeros(n, len(cfg.body_names), 3, device=self.device)
-        self.body_quat_relative_w = torch.zeros(n, len(cfg.body_names), 4, device=self.device)
-        self.body_quat_relative_w[:, :, 0] = 1.0
 
         # Return-based reset sampling state.
         self._configure_reset_sampling()
@@ -236,14 +232,60 @@ class MultiClipMotionCommand(CommandTerm):
                 party_sampler=self.party_sampler.contract(),
                 motion_reference_sha256=motion_reference_digest(self.library),
             )
+        if cfg.reference_timing == "post_step":
+            contract["reference_timing"] = cfg.reference_timing
         return contract
 
     # ------------------------------------------------------------------ reference (mjlab MotionCommand API)
 
     def _refresh_ref(self) -> None:
-        """Cache the reference state / tracked-body states of the current target frames."""
+        """Refresh the actor reference and invalidate geometry for the previous frames."""
         self._ref = self.library.ref(self.frame)
-        self._bodies = self.library.bodies(self.frame)
+        # The Khan actor reads the root/joint goal directly. Only build source
+        # body FK when a current-frame observer or the legacy reward needs it.
+        self._current_bodies = None
+        self._relative = None
+        self._post_ref = None
+        self._post_errors = None
+
+    @property
+    def scored_frame(self) -> torch.Tensor:
+        """Target of the transition whose source is the current actor frame."""
+        return self.library.transition_frame(self.frame)
+
+    def post_step_ref(self) -> RefState:
+        """Prepare current physical kinematics before the managers score the successor.
+
+        mjlab normally refreshes these after auto-reset. Its final physics substep
+        leaves xpos/xquat/cvel one substep behind the integrated qpos/qvel.
+        """
+        if self._post_ref is None or self._post_step != self._env.common_step_counter:
+            self._post_step = self._env.common_step_counter
+            self._post_errors = None
+            self._env.sim.forward()
+            self._post_ref = self.library.ref(self.scored_frame)
+        return self._post_ref
+
+    def post_step_tracking_errors(self) -> dict[str, torch.Tensor]:
+        post_ref = self.post_step_ref()
+        if self._post_errors is None:
+            target = self.library.bodies(self.scored_frame)
+            self._post_errors = body_tracking_errors(
+                self.robot_body_pos_w, self.robot_body_quat_w,
+                self.robot_body_lin_vel_w, self.robot_body_ang_vel_w,
+                target.pos_w + self._env.scene.env_origins[:, None, :], target.quat_w,
+                target.lin_vel_w, target.ang_vel_w, self.motion_anchor_body_index,
+            )
+            # At auto-reset CommandTerm.reset reads these before command advancement.
+            # Include the final step, using the same target and physical state as the reward.
+            errors = self._post_errors
+            self.metrics["error_anchor_pos"] = errors["root_pos"].sqrt()
+            self.metrics["error_anchor_rot"] = errors["root_ori"].sqrt()
+            self.metrics["error_body_pos"] = errors["body_pos"].sqrt().mean(-1)
+            self.metrics["error_body_rot"] = errors["body_ori"].sqrt().mean(-1)
+            self.metrics["error_joint_pos"] = (post_ref.joint_pos - self.robot_joint_pos).norm(dim=-1)
+            self.metrics["error_joint_vel"] = (post_ref.joint_vel - self.robot_joint_vel).norm(dim=-1)
+        return self._post_errors
 
     @property
     def command(self) -> torch.Tensor:
@@ -260,6 +302,24 @@ class MultiClipMotionCommand(CommandTerm):
     @property
     def joint_vel(self) -> torch.Tensor:
         return self._ref.joint_vel
+
+    @property
+    def _bodies(self) -> RefBodies:
+        if self._current_bodies is None:
+            self._current_bodies = self.library.bodies(self.frame)
+        return self._current_bodies
+
+    @property
+    def body_pos_relative_w(self) -> torch.Tensor:
+        if self._relative is None:
+            self.update_relative_body_poses()
+        return self._relative[0]
+
+    @property
+    def body_quat_relative_w(self) -> torch.Tensor:
+        if self._relative is None:
+            self.update_relative_body_poses()
+        return self._relative[1]
 
     @property
     def body_pos_w(self) -> torch.Tensor:
@@ -338,6 +398,8 @@ class MultiClipMotionCommand(CommandTerm):
     # ------------------------------------------------------------------ metrics
 
     def _update_metrics(self):
+        if self.cfg.reference_timing == "post_step":
+            return  # Already recorded before auto-reset by post_step_tracking_errors.
         self.metrics["error_anchor_pos"] = torch.norm(self.anchor_pos_w - self.robot_anchor_pos_w, dim=-1)
         self.metrics["error_anchor_rot"] = quat_error_magnitude(self.anchor_quat_w, self.robot_anchor_quat_w)
         self.metrics["error_body_pos"] = torch.norm(self.body_pos_relative_w - self.robot_body_pos_w, dim=-1).mean(-1)
@@ -454,8 +516,8 @@ class MultiClipMotionCommand(CommandTerm):
         party = getattr(self, "party_sampler", None)
         if party is not None:
             # As in PartyMimic eager resets, a simultaneous physical failure and
-            # timeout remains a failure. The pre-reset frame identifies the
-            # failed bin even if this episode began in an earlier bin.
+            # timeout remains a failure. Upstream charges the source action bin
+            # (f), even when scoring the transition against ref[f+1].
             end_bins = self.library.bin_of_frame(self.frame[ids])
             party.update_episodes(self.episode_start_bin[ids], end_bins, targets, terminated)
         elif not is_window:
@@ -543,7 +605,7 @@ class MultiClipMotionCommand(CommandTerm):
         sampled = self._sample_frames(len(env_ids))
         forced = self.forced_frame[env_ids]
         selected = torch.where(forced >= 0, forced, sampled)
-        if self.cfg.reset_min_remaining_steps > 1:
+        if self.cfg.reset_min_remaining_steps > 1 or self.cfg.reference_timing == "post_step":
             # forced_frame is a public evaluation hook. Assert on-device so
             # regular GPU resets do not add a CPU synchronization point.
             torch._assert_async(self._valid_reset_frames(selected).all(), self._reset_frame_error())
@@ -577,16 +639,10 @@ class MultiClipMotionCommand(CommandTerm):
         self._write_reference_state_to_sim(env_ids, root_pos, root_ori, root_lin_vel, root_ang_vel, joint_pos, joint_vel)
 
     def update_relative_body_poses(self) -> None:
-        nb = len(self.cfg.body_names)
-        anchor_pos = self.anchor_pos_w[:, None, :].repeat(1, nb, 1)
-        anchor_quat = self.anchor_quat_w[:, None, :].repeat(1, nb, 1)
-        robot_anchor_pos = self.robot_anchor_pos_w[:, None, :].repeat(1, nb, 1)
-        robot_anchor_quat = self.robot_anchor_quat_w[:, None, :].repeat(1, nb, 1)
-        delta_pos_w = robot_anchor_pos
-        delta_pos_w[..., 2] = anchor_pos[..., 2]
-        delta_ori_w = yaw_quat(quat_mul(robot_anchor_quat, quat_inv(anchor_quat)))
-        self.body_quat_relative_w = quat_mul(delta_ori_w, self.body_quat_w)
-        self.body_pos_relative_w = delta_pos_w + quat_apply(delta_ori_w, self.body_pos_w - anchor_pos)
+        self._relative = reanchor_reference(
+            self.body_pos_w, self.body_quat_w, self.anchor_pos_w, self.anchor_quat_w,
+            self.robot_anchor_pos_w, self.robot_anchor_quat_w,
+        )
 
     def compute(self, dt: float | torch.Tensor, env_ids: torch.Tensor | None = None) -> None:
         # mjlab uses dt=0 after explicit resets and for freshly auto-reset envs.
@@ -608,18 +664,23 @@ class MultiClipMotionCommand(CommandTerm):
                 if env_ids is not None:
                     advance[env_ids] = True
         self._log_step_rewards(advance)
-        self.frame[advance] += 1
-        over = advance & (self.frame > last)
-        if over.any():
-            self.clip_end |= over
-            self.frame = torch.where(over, last, self.frame)
+        next_frame = self.frame + advance.long()
+        if self.cfg.reference_timing == "post_step":
+            self.clip_end |= advance & (next_frame >= last)
+        else:
+            self.clip_end |= advance & (next_frame > last)
+        torch.minimum(next_frame, last, out=self.frame)
         self._refresh_ref()
-        self.update_relative_body_poses()
+        if self.cfg.reference_timing == "legacy":
+            self.update_relative_body_poses()
 
     def reset_to_frame(self, env_ids: torch.Tensor, frame: torch.Tensor) -> None:
-        """Deterministic reference-frame reset plus configured actual-root clearance."""
-        if self.cfg.reset_min_remaining_steps > 1 and not bool(self._valid_reset_frames(frame).all()):
-            raise ValueError(self._reset_frame_error())
+        """Write a deterministic pose and actor reference. Use forced_frame with
+        env.reset() to also restart the episode, observation history, and replay.
+        """
+        if self.cfg.reset_min_remaining_steps > 1 or self.cfg.reference_timing == "post_step":
+            if not bool(self._valid_reset_frames(frame).all()):
+                raise ValueError(self._reset_frame_error())
         self.ep_len[env_ids] = 0
         self.ep_reward_sum[env_ids] = 0
         self.ep_discounted_return[env_ids] = 0
@@ -630,6 +691,9 @@ class MultiClipMotionCommand(CommandTerm):
         self._write_reference_state_to_sim(
             env_ids, r.root_pos_w + self._env.scene.env_origins[env_ids], r.root_quat_w, r.root_lin_vel_w, r.root_ang_vel_w, r.joint_pos, r.joint_vel
         )
+        if self.cfg.reference_timing == "post_step":
+            self._env.sim.forward()  # Relative-pose observers read the newly written robot state.
+        self._refresh_ref()
 
     def _valid_reset_frames(self, frame: torch.Tensor) -> torch.Tensor:
         lib = self.library
@@ -637,6 +701,8 @@ class MultiClipMotionCommand(CommandTerm):
         return (frame >= 0) & (frame < lib.num_frames) & (frame + self.cfg.reset_min_remaining_steps <= last)
 
     def _reset_frame_error(self) -> str:
+        if self.cfg.reset_min_remaining_steps == 1:
+            return "Reset frame must have a successor within the same clip"
         return ("Reset frame must be inside its clip with at least "
                 f"{self.cfg.reset_min_remaining_steps} subsequent reference steps; "
                 "set reset_min_remaining_steps=1 explicitly for unrestricted evaluation starts")
@@ -684,6 +750,7 @@ class MultiClipMotionCommandCfg(CommandTermCfg):
     body_names: tuple[str, ...]
     entity_name: str = "robot"
     robot_name: str = "g1"
+    reference_timing: ReferenceTiming = "legacy"
     future_frames: int = 10
     bin_frames: int = 50
     merge_short_tail_bins: bool = False

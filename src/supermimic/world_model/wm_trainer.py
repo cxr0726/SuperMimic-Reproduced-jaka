@@ -104,8 +104,12 @@ class WorldModelTrainer:
 
     def loss_on(self, w: WindowBatch):
         k, n = w.frame.shape
-        # Only the root pose of the references is needed for the termination features.
-        r = self.lib.ref(w.frame.reshape(-1))
+        # Replay stores the source frame of each action. Its failure label
+        # describes the reached state and uses the simulator's scoring frame.
+        frames = w.frame.reshape(-1)
+        if getattr(self.lib, "reference_timing", "legacy") == "post_step":
+            frames = self.lib.transition_frame(frames)
+        r = self.lib.ref(frames)
         if self.compile_full_window:
             return self.wm.window_loss_full(
                 w.states, w.a_exec, w.xi, w.done,

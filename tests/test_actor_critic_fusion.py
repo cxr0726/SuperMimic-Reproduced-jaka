@@ -168,6 +168,9 @@ def test_inductor_critic_gather_loss_gae_and_bootstrap_gradients_match_eager(dty
     compiled_gae = torch.compile(gae_targets, fullgraph=True, dynamic=False)
     torch.testing.assert_close(compiled_gae(rewards, done, values, .99, .95),
                                gae_targets(rewards, done, values, .99, .95), **tolerance)
+    clip_end = torch.arange(B) % 2 == 0
+    torch.testing.assert_close(compiled_gae(rewards, done, values, .99, .95, clip_end),
+                               gae_targets(rewards, done, values, .99, .95, clip_end), **tolerance)
 
 
 def test_fused_update_preserves_metrics_gradients_optimizer_ema_and_rng(monkeypatch):

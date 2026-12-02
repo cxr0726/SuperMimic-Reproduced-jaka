@@ -1,4 +1,4 @@
-"""Clip-aware bootstrap successors without changing physical episode timing."""
+"""Clip-aware sampler successors and physical episode boundaries for both timing protocols."""
 
 import copy
 from types import SimpleNamespace
@@ -77,6 +77,19 @@ def _command(lib, sampler, initial=80):
     cmd._refresh_ref = lambda: None
     cmd.update_relative_body_poses = lambda: None
     return cmd
+
+
+def test_post_step_reference_never_crosses_a_clip_and_last_frame_cannot_start_an_episode():
+    lib = _library(lengths=(2, 3))
+    frames = torch.arange(5)
+    assert lib.transition_frame(frames).tolist() == frames.tolist()  # Legacy source convention.
+    lib.reference_timing = "post_step"
+    cmd = _command(lib, _sampler(lib))
+    cmd.cfg.reference_timing = lib.reference_timing
+    assert lib.transition_frame(frames).tolist() == [1, 1, 3, 4, 4]
+    assert cmd._valid_reset_frames(frames).tolist() == [True, False, True, True, False]
+    with pytest.raises(ValueError, match="must have a successor"):
+        cmd.reset_to_frame(torch.tensor([0]), torch.tensor([1]))
 
 
 def test_real_command_keeps_its_old_end_timing_but_h20_bootstrap_stays_in_clip():

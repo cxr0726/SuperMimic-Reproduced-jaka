@@ -163,7 +163,7 @@ def main():
     critic.requires_grad_(False)
     lib = MotionLibrary([args.library], spec.tracked_bodies, q0, device=device,
                         compact=True, robot_name=cfg.robot, root_body_name=spec.root_body,
-                        reference_fk_compile=True)
+                        reference_fk_compile=True, reference_timing=cfg.env.reference_timing)
     compiled_fn, eager_fn = lib._reference_bodies_fn, lib._compact_bodies
     trainer = PolicyTrainer(wm, policy, critic, lib, cfg.policy_trainer)
     n, horizon, history = cfg.policy_trainer.batch_size, cfg.policy_trainer.horizon, cfg.policy.history

@@ -2,7 +2,7 @@
 
 Each row holds the state ``s_t`` at the start of a control step together with the
 transition that followed it: clean action ``a_t``, executed action ``a_exec_t``, sim
-context ``xi_t``, reward ``r_{t+1}``, the target frame/clip of that step and bookkeeping
+context ``xi_t``, reward ``r_{t+1}``, the actor's source frame/clip and bookkeeping
 flags. When an episode ends an extra *terminal* row is written that holds ``s_{T+1}``
 (no transition out of it) and the termination label of that state, so k-step windows
 can use it as their last target state and the termination head gets positive labels.
@@ -24,7 +24,7 @@ class WindowBatch:
     xi: torch.Tensor  # (n, X) context at the window start (constant inside an episode)
     reward: torch.Tensor  # (k, n)
     done: torch.Tensor  # (k, n) termination label of states 1..k
-    frame: torch.Tensor  # (k, n) target frame of each transition
+    frame: torch.Tensor  # (k, n) source reference frame of each action
     prev_exec: torch.Tensor | None = None  # (n, A) previous pre-queue command at the start
     first_step: torch.Tensor | None = None  # (n,) initial control step after reset
 

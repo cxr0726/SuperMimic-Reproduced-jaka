@@ -44,7 +44,8 @@ def main(ckpt: Path, npz_dir: Path | None = None, clips: list[str] | None = None
         files = [str(f) for f in discover_npz(npz_dir, names=clips, manifest=manifest)]
     actual_envs, compact = benchmark_source(files, num_envs)
     print(f"Benchmark device={device}; environments={actual_envs}; compact={compact}; "
-          f"reference FK compile={reference_fk_compile}; policy weights={policy.checkpoint_policy_weights}", flush=True)
+          f"reference timing={cfg['env']['reference_timing']}; reference FK compile={reference_fk_compile}; "
+          f"policy weights={policy.checkpoint_policy_weights}", flush=True)
     started = time.monotonic()
     results = run_benchmark(
         policy, files, device=device, num_envs=num_envs,
@@ -64,10 +65,10 @@ def main(ckpt: Path, npz_dir: Path | None = None, clips: list[str] | None = None
             print(f"  {k:28s} {v:.4f}")
     worst = sorted(results, key=lambda r: r.norm_return)[:10]
     for r in worst:
-        print(f"  {r.name:32s} ret {r.norm_return:.3f} steps {r.steps}/{r.frames} {'FAIL@' + str(r.fail_step) if r.failed else ''}")
+        print(f"  {r.name:32s} ret {r.norm_return:.3f} steps {r.steps} frames {r.frames} {'FAIL@' + str(r.fail_step) if r.failed else ''}")
     out = out or ckpt.parent / f"benchmark_{ckpt.stem}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
-    save_results(results, out)
+    save_results(results, out, reference_timing=cfg["env"]["reference_timing"])
     elapsed = time.monotonic() - started
     def sha256(path):
         with Path(path).open("rb") as stream:
@@ -88,6 +89,7 @@ def main(ckpt: Path, npz_dir: Path | None = None, clips: list[str] | None = None
         "robot_contract": robot_contract(robot.name, observation_layout=policy.cfg.observation_layout,
                                          env_config=cfg["env"]),
         "protocol": {"seed": 0, "start_frame": 0, "episodes_per_clip": 1,
+                     "reference_timing": cfg["env"]["reference_timing"],
                      "noise": False, "domain_randomization": False, "actuator_delay": False,
                      "deterministic_policy": True, "bitwise_physics_guaranteed": False,
                      "reset_root_z_offset": cfg["env"].get("reset_root_z_offset")},

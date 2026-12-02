@@ -24,6 +24,7 @@ from supermimic.observation_layout import (
     resolve_observation_sizes,
 )
 from supermimic.policy.nets import Policy, PolicyCfg
+from supermimic.reference_timing import ReferenceTiming, checkpoint_reference_timing, resolve_reference_timing
 from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking, validate_robot_contract
 from supermimic.robots.registry import RobotName, get_robot_spec
 from supermimic.sim_context import ContextKind
@@ -128,7 +129,8 @@ def load_policy_from_checkpoint(path: str | Path, device: str, *,
     validate_robot_contract(ck, robot.name, layout)
     # Return the checkpoint's context even when evaluating a pre-v2 policy.
     # The saved object/contract itself stays untouched during validation.
-    cfg = {**cfg, "env": {**cfg["env"], "context_layout": checkpoint_context_layout(cfg)}}
+    cfg = {**cfg, "env": {**cfg["env"], "context_layout": checkpoint_context_layout(cfg),
+                          "reference_timing": checkpoint_reference_timing(cfg)}}
     pcfg = PolicyCfg(**{k: (tuple(v) if isinstance(v, list) else v) for k, v in pc.items()})
     reference_parameters = {}
     if pcfg.action_mode == "reference_residual":
@@ -157,6 +159,7 @@ def load_policy_from_checkpoint(path: str | Path, device: str, *,
     policy.checkpoint_policy_ema_updates = ck.get("policy_ema_updates") if use_ema else None
     policy.checkpoint_policy_ema_decay = ck.get("policy_ema_decay") if use_ema else None
     policy.checkpoint_context_layout = cfg["env"]["context_layout"]
+    policy.checkpoint_reference_timing = cfg["env"]["reference_timing"]
     policy.checkpoint_foot_tracking = checkpoint_foot_tracking(cfg)
     policy.eval()
     return policy, cfg
@@ -183,6 +186,7 @@ def run_benchmark(policy: Policy, npz_files: list[str], device: str = "cuda:0", 
         history_length=policy.cfg.history if history_length is None else history_length,
         observation_layout=layout,
         context_layout=context_layout or getattr(policy, "checkpoint_context_layout", None),
+        reference_timing=resolve_reference_timing(robot, getattr(policy, "checkpoint_reference_timing", None)),
         foot_tracking=getattr(policy, "checkpoint_foot_tracking", False) if foot_tracking is None else foot_tracking,
         episode_length_s=1.0e5,  # clip end decides
         action_noise_std=0.0,
@@ -233,13 +237,17 @@ def run_benchmark(policy: Policy, npz_files: list[str], device: str = "cuda:0", 
                     ci = int(current[e])
                     if ci < n_clips and ci not in results:
                         st = int(steps[e])
+                        length = lib.clips[ci].length
+                        failed = bool(term[e])
+                        if lib.reference_timing == "post_step" and (st > length - 1 or (not failed and st != length - 1)):
+                            raise RuntimeError(f"Clip {lib.clips[ci].name}: {st} steps for {length} frames, failed={failed}")
                         results[ci] = ClipResult(
                             name=lib.clips[ci].name,
-                            frames=lib.clips[ci].length,
+                            frames=length,
                             steps=st,
                             norm_return=float(ret_sum[e]) / (max_r * max(st, 1)),
-                            failed=bool(term[e]),
-                            fail_step=st if bool(term[e]) else -1,
+                            failed=failed,
+                            fail_step=st if failed else -1,
                             terms={n: float(term_sum[e, i]) / max(st, 1) for i, n in enumerate(term_names)},
                         )
                         remaining -= 1
@@ -272,5 +280,8 @@ def summarize(results: list[ClipResult]) -> dict:
     return out
 
 
-def save_results(results: list[ClipResult], path: str | Path) -> None:
-    Path(path).write_text(json.dumps({"summary": summarize(results), "clips": [asdict(r) for r in results]}, indent=1))
+def save_results(results: list[ClipResult], path: str | Path, *, reference_timing: ReferenceTiming | None = None) -> None:
+    payload = {"summary": summarize(results), "clips": [asdict(r) for r in results]}
+    if reference_timing is not None:
+        payload["reference_timing"] = reference_timing
+    Path(path).write_text(json.dumps(payload, indent=1))

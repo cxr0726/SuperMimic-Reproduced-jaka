@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from supermimic.reference_timing import ReferenceTiming
 from supermimic.kinematics.rotations import (
     projected_gravity,
     quat_apply,
@@ -194,6 +195,8 @@ def read_npz_reference(
 
 
 class MotionLibrary:
+    reference_timing: ReferenceTiming = "legacy"
+
     def __init__(
         self,
         npz_files: list[str | Path],
@@ -211,12 +214,14 @@ class MotionLibrary:
         merge_short_tail_bins: bool = False,
         packed_clip_names: tuple[str, ...] | list[str] | None = None,
         tail_bin_merge_fraction: float = 0.5,
+        reference_timing: ReferenceTiming = "legacy",
     ):
         from supermimic.robots.registry import get_robot_spec
 
         robot_spec = get_robot_spec(robot_name)
         self.device = torch.device(device)
         self.dtype = dtype
+        self.reference_timing = reference_timing
         self.robot_name = robot_name
         self.root_body_name = root_body_name
         self.body_names = tuple(body_names)
@@ -301,6 +306,10 @@ class MotionLibrary:
                     chunks.append(bodies[key])
             clips.append(ClipInfo(Path(f).stem, start, n))
             start += n
+        if reference_timing == "post_step":
+            for clip in clips:
+                if clip.length < 2:
+                    raise ValueError(f"Post-step reference timing needs at least two frames in clip {clip.name!r}")
         self.clips = clips
         self.num_clips = len(clips)
         self.num_frames = start
@@ -454,6 +463,12 @@ class MotionLibrary:
 
     def last_frame_of(self, frame: torch.Tensor) -> torch.Tensor:
         return self.clip_last[self.frame_clip[frame]]
+
+    def transition_frame(self, frame: torch.Tensor) -> torch.Tensor:
+        """Reference to score after applying the action selected at a source frame."""
+        if self.reference_timing == "post_step":
+            return torch.minimum(frame + 1, self.last_frame_of(frame))
+        return frame
 
     def goal_window(self, frame: torch.Tensor, k: int) -> torch.Tensor:
         """(N, k*68) goal features of frames frame..frame+k-1, clamped at the clip end."""

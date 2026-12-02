@@ -165,7 +165,7 @@ class AnalyticHeads:
         ref: ReferenceFrame, bodies=None, *, prev_prev_action: torch.Tensor | None = None,
         second_diff_valid: torch.Tensor | None = None,
     ):
-        """Reward r_{t+1} of reaching s_next (= s_{t+1}) under target frame g_t. Returns dict with 'total'."""
+        """Score the reached state against the transition's reference frame. Returns dict with 'total'."""
         b = bodies if bodies is not None else self.robot_bodies(s_next)
         return tracking_reward_terms(
             robot_body_pos_w=b["pos"],

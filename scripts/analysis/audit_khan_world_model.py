@@ -94,6 +94,7 @@ def main():
                 idx = torch.as_tensor(indices)
                 row = {
                     "policy_iteration": policy_it, "model_iteration": model_it,
+                    "reference_timing": str(data.get("reference_timing", "legacy")),
                     "clip": str(name), "recorded_transitions": len(indices),
                     "teacher_forced_1step_nse_mean": float(nse[idx].mean()),
                     "teacher_forced_1step_nse_last_32_mean": float(nse[idx[-32:]].mean()),
@@ -144,7 +145,7 @@ def main():
                 reports.append(row)
     output = {
         "protocol": "Offline real-action replay. Each open-loop window starts from the true recorded state; actions and context are the real recorded sequence, not actions recomputed in predicted states.",
-        "state_timestamp": "Raw qpos/qvel are post-integration. Captured true termination checks use the normal mjlab kinematics lag of one 0.005s physics substep. Raw-state model features can differ slightly from those checks.",
+        "state_timestamp": "Raw qpos/qvel are post-integration. Post_step captures score against the successor after refreshing kinematics. Legacy captures use the source reference and retain the last physics substep's 0.005 s kinematics lag.",
         "nse": "Normalized squared error averaged over state error dimensions using checkpoint StateSpec scales; not physical percentage error.",
         "results": reports,
     }

@@ -86,12 +86,18 @@ def test_khan_config_uses_isaac_observation_and_extends_neck_tracking_reward():
     assert tuple(khan.observations["goal"].terms) == ("command",)
     assert khan.commands["motion"].future_frames == 5
     assert g1.commands["motion"].future_frames == 10
+    assert khan.commands["motion"].reference_timing == "post_step"
+    assert g1.commands["motion"].reference_timing == "legacy"
     assert len(khan.rewards) == 10 and len(g1.rewards) == 8
     for name, original in g1.rewards.items():
         term = khan.rewards[name]
-        assert term.func is original.func
         assert term.weight == original.weight
-        assert term.params == original.params
+        if name.startswith("motion_"):
+            assert term.func.__name__ == "post_step_body_tracking_exp"
+            assert term.params["std"] == original.params["std"]
+        else:
+            assert term.func is original.func
+            assert term.params == original.params
     for name, weight, std in (("motion_neck_pos", 0.5, 0.3),
                               ("motion_neck_vel", 0.1, 1.0)):
         term = khan.rewards[name]
@@ -215,7 +221,7 @@ def test_khan_spaces_observation_reward_history_and_replay(setup_khan):
             future.root_pos_w, future.root_quat_w, future.joint_pos), rtol=0, atol=1e-6)
         torch.testing.assert_close(obs["policy"][:, :30], isaac_anchor_orientation(
             cmd.robot_anchor_quat_w, future.root_quat_w), rtol=0, atol=2e-5)
-        ref = reference_at(cmd.library, cmd.frame)
+        ref = reference_at(cmd.library, cmd.scored_frame)
         ours = heads.reward(state, env.action_manager.action, env.action_manager.prev_action, ref)
         for name in env.cfg.rewards:
             # The manager owns resolved joint IDs; env.cfg retains unresolved
@@ -228,7 +234,7 @@ def test_khan_spaces_observation_reward_history_and_replay(setup_khan):
             error = (ours[name] / env.step_dt - theirs).abs().max().item()
             worst_rewards[name] = max(worst_rewards[name], error)
         features = heads.termination_features(state[:, :3], state[:, 3:7], ref)
-        torch.testing.assert_close(features[:, 0], cmd.root_pos_w[:, 2] - cmd.robot_root_pos_w[:, 2],
+        torch.testing.assert_close(features[:, 0], (ref.root_pos_w + env.scene.env_origins)[:, 2] - cmd.robot_root_pos_w[:, 2],
                                    rtol=0, atol=2e-5)
         assert torch.equal(features[:, 0].abs() > 0.25, sm_term.bad_root_height(env, "motion"))
         assert torch.equal(features[:, 1].abs() > 0.8, sm_term.bad_root_tilt(env, "motion"))
@@ -311,13 +317,108 @@ def test_khan_domain_randomization_and_reset_noise(setup_khan):
 
 
 @NEEDS_CUDA_DATA
+def test_post_step_mixed_clip_ends_use_final_reward_and_record_the_reached_state(tmp_path, monkeypatch):
+    import numpy as np
+
+    # Two adjacent clips. A different root position on the first clip's last frame
+    # makes source/successor scoring distinguishable even from a perfect initial pose.
+    paths = []
+    with np.load(NPZ) as data:
+        frame_count = data["joint_pos"].shape[:1]
+        for index, length in enumerate((2, 3, 2)):
+            clip = {k: (v[:length].copy() if v.shape[:1] == frame_count else v)
+                    for k, v in data.items()}
+            clip["body_pos_w"][-1, :, 0] += 0.15
+            if index == 2:
+                clip["body_pos_w"][-1, :, 2] += 0.5
+            path = tmp_path / f"clip{index}.npz"
+            np.savez(path, **clip)
+            paths.append(str(path))
+    env = make_env(SuperMimicEnvCfgArgs(
+        npz_files=paths, robot="khan_mini", num_envs=2, replay_capacity=12,
+        domain_randomization=False, obs_noise=False, reset_noise=False,
+        reset_root_z_offset=0., sampling_mode="start", actuator_delay=False,
+        foot_tracking=True, action_noise_std=0.,
+    ), device="cuda:0")
+    try:
+        from supermimic.envs.mdp.rewards import TrackingRewardCfg
+
+        cmd = env.command_manager.get_term("motion")
+        cmd.forced_frame[:] = torch.tensor([0, 2], device=env.device)
+        env.reset()
+        rec = env.recorder_manager.get_term("replay")
+        robot, spec = env.scene["robot"], get_robot_spec("khan_mini")
+        heads = AnalyticHeads(
+            G1Kinematics(spec.load_model(), device=env.device), spec.tracked_bodies,
+            spec.anchor_body, spec.root_body, robot.data.soft_joint_pos_limits[0].clone(),
+            robot.data.default_joint_pos[0].clone(), reward_cfg=TrackingRewardCfg.for_joint_names(
+                spec.joint_names, foot_tracking=True),
+        )
+        io = StateIO(env)
+        native_compute = env.reward_manager.compute
+        scored = []
+
+        def check_native_versus_analytic(dt):
+            score = native_compute(dt)
+            state = io.read()
+            score_frame = cmd.frame + 1
+            assert torch.equal(cmd.scored_frame, score_frame)
+            reference = reference_at(cmd.library, score_frame)
+            expected = heads.reward(state, env.action_manager.action, env.action_manager.prev_action, reference)
+            torch.testing.assert_close(score, expected["total"], rtol=1e-5, atol=1e-6)
+            for name in env.cfg.rewards:
+                torch.testing.assert_close(env.reward_manager.get_term(name), expected[name], rtol=1e-5, atol=1e-6)
+            assert torch.equal(heads.terminated(state, reference), env.reset_terminated)
+            scored.append((cmd.frame.tolist(), score_frame.tolist()))
+            return score
+
+        monkeypatch.setattr(env.reward_manager, "compute", check_native_versus_analytic)
+        commands = torch.zeros(2, 27, device=env.device)
+        cmd.forced_frame[:] = 2
+        rows = rec.buffer.ptr.clone()
+        _, reward, failure, timeout, _ = env.step(commands)
+        assert failure.tolist() == [False, False] and timeout.tolist() == [True, False]
+        assert cmd.frame.tolist() == [2, 3]  # auto-reset first world, advanced second
+        start, terminal = rows[0], (rows[0] + 1) % rec.buffer.T
+        assert rec.buffer.frame[0, start].item() == 0
+        assert rec.buffer.frame[0, terminal].item() == 1
+        assert rec.buffer.clip[0, terminal].item() == 0
+        assert rec.buffer.terminal[0, terminal] and not rec.buffer.done[0, terminal]
+        torch.testing.assert_close(rec.buffer.r[0, start], reward[0], rtol=0, atol=0)
+        _, _, failure, timeout, _ = env.step(commands)
+        assert failure.tolist() == [False, False] and timeout.tolist() == [False, True]
+        # Same-step physical failure still carries the true terminal label, also
+        # when the end timeout coincides. Only the successor has the high root.
+        cmd.forced_frame[:] = torch.tensor([5, 2], device=env.device)
+        env.reset()
+        rows = rec.buffer.ptr.clone()
+        _, _, failure, timeout, _ = env.step(commands)
+        assert failure.tolist() == [True, False] and timeout.tolist() == [True, False]
+        terminal = (rows[0] + 1) % rec.buffer.T
+        assert rec.buffer.done[0, terminal] and rec.buffer.frame[0, terminal] == 6
+        assert scored == [([0, 2], [1, 3]), ([2, 3], [3, 4]), ([5, 2], [6, 3])]
+
+        # Also exercise an explicit pose write after the body cache was populated.
+        _ = cmd.body_pos_relative_w
+        ids = torch.tensor([0], device=env.device)
+        new_frame = torch.tensor([3], device=env.device)
+        cmd.reset_to_frame(ids, new_frame)
+        target = reference_at(cmd.library, new_frame)
+        torch.testing.assert_close(cmd.joint_pos[ids], target.joint_pos)
+        torch.testing.assert_close(cmd.root_pos_w[ids], target.root_pos_w + env.scene.env_origins[ids])
+        torch.testing.assert_close(cmd.body_pos_w[ids], target.body_pos_w + env.scene.env_origins[ids, None])
+    finally:
+        env.close()
+
+
+@NEEDS_CUDA_DATA
 def test_khan_root_terminations_and_state_io(setup_khan):
     from supermimic.kinematics.rotations import projected_gravity
 
     env, _, _, heads, io = setup_khan
     env.reset()
     cmd = env.command_manager.get_term("motion")
-    ref = reference_at(cmd.library, cmd.frame)
+    ref = reference_at(cmd.library, cmd.scored_frame)
     base = io.read()
     base[:, :3] = ref.root_pos_w
     base[:, 3:7] = ref.root_quat_w
