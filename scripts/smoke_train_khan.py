@@ -59,8 +59,6 @@ def verify_checkpoint_restore(trainer, models, checkpoint: Path) -> dict:
                   "critic": trainer.policy_trainer.critic_opt}
     states = {name: _copy_to_cpu(opt.state_dict()) for name, opt in optimizers.items()}
     sampler = {key: getattr(trainer.command, key).clone() for key in ("bin_return", "bin_memory")}
-    party = getattr(trainer.command, "party_sampler", None)
-    party_before = _copy_to_cpu(party.state_dict()) if party is not None else None
     ema = trainer.policy_trainer.ema
     ema_before = _copy_to_cpu(ema.state_dict()) if ema is not None else None
     ema_updates = ema.num_updates if ema is not None else 0
@@ -70,11 +68,6 @@ def verify_checkpoint_restore(trainer, models, checkpoint: Path) -> dict:
             next(model.parameters()).add_(1.0)
         for value in sampler:
             getattr(trainer.command, value).zero_()
-        if party is not None:
-            party.failure.fill_(1.)
-            party.reset_count.fill_(123)
-            party.episode_count.fill_(456)
-            party.num_updates = party.num_samples = -1
         if ema is not None:
             next(ema.module.parameters()).add_(2.0)
             ema.num_updates = -1
@@ -89,8 +82,6 @@ def verify_checkpoint_restore(trainer, models, checkpoint: Path) -> dict:
         torch.testing.assert_close(next(model.parameters()), probes[name], rtol=0, atol=0)
     for key, value in sampler.items():
         torch.testing.assert_close(getattr(trainer.command, key), value, rtol=0, atol=0)
-    if party is not None:
-        _assert_tree_equal(party.state_dict(), party_before)
     for name, opt in optimizers.items():
         _assert_tree_equal(opt.state_dict(), states[name])
     if ema is not None:
@@ -99,7 +90,6 @@ def verify_checkpoint_restore(trainer, models, checkpoint: Path) -> dict:
     return {"passed": True, "optimizer_states_erased_and_restored": list(optimizers),
             "optimizer_parameter_groups_restored": True,
             "sampler_fields_restored": list(sampler),
-            "party_sampler_full_state_restored": party is not None,
             "ema_state_and_update_count_restored": ema is not None}
 
 

@@ -149,45 +149,10 @@ the formal server command leaves it off. The linked observation document separat
 historical validation from earlier noisy-goal and 287-input critic versions, and
 records the warnings and validation limits.
 
-Fresh training retains the official `window_value` reset sampler (20 physical
-steps per update, count memory 256). Both Khan server launchers also accept
-`--reset-sampler partymimic` to select the cluster-balanced and failure-aware
-sampler adapted from [PartyMimic](https://github.com/Roboparty/PartyMimic), commit
-`8ee98945`. Its defaults are 24 clusters, cluster power 0 and failure share 0.3.
-The five bin features are root height mean/std, log horizontal root speed,
-absolute world-z angular velocity and log joint-speed norm. Nonempty clusters
-receive equal exploration mass; bins are uniform within each cluster. With
-failure history, the default distribution is `0.35 cluster + 0.28 return +
-0.07 history + 0.30 failure`. Failure rates are measured at the episode-ending
-bin and reset mass moves to its preceding legal bin in the same clip. Episode
-start returns use mean-reward continuation at normal cutoffs. Without failure
-history, the full `0.5 cluster + 0.4 return + 0.1 history` mixture is retained.
-
-The port keeps Khan's merged tails and strict H32 reset eligibility. Clustering
-runs once on CPU without consuming the simulation RNG; checkpointed labels,
-features, returns, failure rates and actual reset counts are restored together.
-The sampler contract fingerprints the reference contents as well as bin layout.
-Resume inherits the saved algorithm and parameters; switching algorithms
-requires a new run. TensorBoard records both per-cluster probabilities and
-cumulative actual reset shares. Replay sampling and learner settings are unchanged.
-
-```bash
-bash scripts/training/train_khan_compact_server.sh \
-  --library data/pt/khan_combined_8452_compact_optimized.pt \
-  --run-name khan_party1024_optimized_no_seconddiff_partyreset_4096 \
-  --no-ankle-action-second-diff \
-  --reset-sampler partymimic --reset-diversity-clusters 24 \
-  --reset-cluster-power 0 --reset-failure-share 0.3
-```
-
-This option does not guarantee more single-leg practice. The reference-only
-features omit foot support and static pose: on the current optimized library,
-the 12 name-selected balance/single-leg clips have 0.340% initial reset mass,
-versus 0.434% in the previous trained window sampler's final snapshot. These
-are different training stages, not a comparison of trained policy quality.
-Simulation-successful but hardware-unstable motions cannot trigger the failure
-share through their hardware outcomes. Existing return-sampler history is in
-[`docs/KHAN_SERVER_TRAINING.md`](docs/KHAN_SERVER_TRAINING.md#起始-bin-采样器2026-11-02).
+Reset sampling now updates episode start bins with mean-reward continuation at
+normal cutoffs, zero initial scores, return/history EMA weights 0.2/0.001 and
+strict full-H reference availability. See the sampler comparison and checkpoint
+migration notes in [`docs/KHAN_SERVER_TRAINING.md`](docs/KHAN_SERVER_TRAINING.md#起始-bin-采样器2026-11-02).
 
 For server training, use
 `bash scripts/training/train_khan_server.sh --num-envs 4096 --run-name khan_lafan1_delay_convex`.

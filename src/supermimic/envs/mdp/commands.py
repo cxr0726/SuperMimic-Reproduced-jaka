@@ -30,9 +30,7 @@ from mjlab.utils.lab_api.math import (
     yaw_quat,
 )
 
-from supermimic.envs.mdp.motion_clusters import build_motion_clusters, motion_reference_digest
 from supermimic.envs.mdp.motion_library import MotionLibrary
-from supermimic.envs.mdp.party_reset_sampling import PartyResetSampler, PartyResetSamplerCfg
 from supermimic.envs.mdp.reset_sampling import (
     ResetEpisodeDiagnostics,
     WindowValueSampler,
@@ -87,10 +85,9 @@ class MultiClipMotionCommand(CommandTerm):
         self._configure_reset_sampling()
         self.bin_return = torch.zeros(lib.num_bins, device=self.device)
         self.bin_memory = torch.zeros_like(self.bin_return)
-        if cfg.reset_sampler not in ("legacy", "window_value", "partymimic"):
+        if cfg.reset_sampler not in ("legacy", "window_value"):
             raise ValueError(f"Unknown reset sampler: {cfg.reset_sampler}")
         self.window_sampler = None
-        self.party_sampler = None
         if cfg.reset_sampler == "window_value":
             if not math.isclose(cfg.hard_ratio, 1 - cfg.uniform_ratio - cfg.memory_ratio):
                 raise ValueError("Window sampler mixture weights must sum to one")
@@ -103,8 +100,6 @@ class MultiClipMotionCommand(CommandTerm):
                 last_frame_of=lib.last_frame_of,
             )
             self.bin_return = self.window_sampler.value
-        elif cfg.reset_sampler == "partymimic":
-            self._configure_party_sampler()
         self.reset_sampler_statistics()
         self.sampler_contract = self._make_sampler_contract()
         # Evaluation hook: when >= 0, the next reset of that env starts exactly at this global frame.
@@ -120,51 +115,6 @@ class MultiClipMotionCommand(CommandTerm):
         for k in ("error_anchor_pos", "error_anchor_rot", "error_body_pos", "error_body_rot",
                   "error_joint_pos", "error_joint_vel", "sampling_entropy", "episode_return_to_go"):
             self.metrics[k] = torch.zeros(n, device=self.device)
-
-    def _configure_party_sampler(self) -> None:
-        """Reuse checkpoint topology on resume instead of fitting k-means again."""
-        lib, cfg = self.library, self.cfg
-        cached = cfg.party_cluster_state
-        if cached is not None:
-            if not isinstance(cached, dict):
-                raise ValueError("Party cluster state must be a checkpoint dictionary")
-            labels, features = cached.get("cluster_labels"), cached.get("features")
-            if (not isinstance(labels, torch.Tensor) or labels.dtype != torch.long
-                    or labels.shape != lib.bin_clip.shape):
-                raise ValueError("Party cached cluster_labels must be a bin-sized int64 tensor")
-            if features is not None and (
-                not isinstance(features, torch.Tensor) or not features.is_floating_point()
-            ):
-                raise ValueError("Party cached features must be a floating-point tensor or None")
-            if cfg.reset_diversity_clusters and features is None:
-                raise ValueError("Party clustered resume requires saved features")
-            labels = labels.to(lib.device)
-            features = features.to(lib.device) if features is not None else None
-        elif cfg.reset_diversity_clusters:
-            labels, features = build_motion_clusters(
-                lib, k=cfg.reset_diversity_clusters, iters=50, seed=0,
-                sampleable_bins=self.sampleable_bins,
-            )
-        else:
-            labels = torch.where(
-                self.sampleable_bins, torch.zeros_like(lib.bin_clip),
-                torch.full_like(lib.bin_clip, -1),
-            )
-            features = None
-        self.party_sampler = PartyResetSampler(
-            PartyResetSamplerCfg(
-                clusters=cfg.reset_diversity_clusters,
-                cluster_power=cfg.reset_cluster_power,
-                failure_share=cfg.reset_failure_share,
-                uniform_ratio=cfg.uniform_ratio, hard_ratio=cfg.hard_ratio,
-                memory_ratio=cfg.memory_ratio, softmax_temp=cfg.softmax_temp,
-                return_ema=cfg.ema_alpha, memory_ema=cfg.memory_alpha,
-            ),
-            bin_clip=lib.bin_clip, sampleable_bins=self.sampleable_bins,
-            cluster_labels=labels, g_max=cfg.g_max, features=features,
-        )
-        self.bin_return = self.party_sampler.value
-        self.bin_memory = self.party_sampler.memory
 
     def _configure_reset_sampling(self) -> None:
         """Precompute admissible starts; runtime sampling stays entirely on-device."""
@@ -227,14 +177,6 @@ class MultiClipMotionCommand(CommandTerm):
                 clip_end_bootstrap="all_bin_value_mean",
                 frame_bin_mapping="clip_local_with_merged_tail",
                 bootstrap_next_frame="clip_clamped",
-            )
-        elif cfg.reset_sampler == "partymimic":
-            contract.update(
-                version=7, algorithm="partymimic_cluster_failure",
-                failure_timeout_precedence="failure",
-                failure_credit="end_bin_and_previous_same_clip",
-                party_sampler=self.party_sampler.contract(),
-                motion_reference_sha256=motion_reference_digest(self.library),
             )
         return contract
 
@@ -350,10 +292,6 @@ class MultiClipMotionCommand(CommandTerm):
     def reset_sampler_statistics(self) -> None:
         """Discard scores from a different sampler algorithm without changing networks."""
         window = getattr(self, "window_sampler", None)
-        party = getattr(self, "party_sampler", None)
-        if party is not None:
-            party.reset()
-            return
         if window is not None:
             window.reset()
         else:
@@ -384,20 +322,6 @@ class MultiClipMotionCommand(CommandTerm):
     def window_sampler_state_dict(self):
         window = getattr(self, "window_sampler", None)
         return window.state_dict() if window is not None else None
-
-    def party_sampler_state_dict(self):
-        party = getattr(self, "party_sampler", None)
-        return party.state_dict() if party is not None else None
-
-    def load_party_sampler_state_dict(self, state):
-        party = getattr(self, "party_sampler", None)
-        if party is None:
-            raise ValueError("A PartyMimic sampler checkpoint needs the partymimic algorithm")
-        party.load_state_dict(state)
-        p = party.probabilities
-        self.metrics["sampling_entropy"][:] = -(p * (p + 1e-12).log()).sum() / math.log(
-            max(self.num_sampleable_bins, 2)
-        )
 
     def load_window_sampler_state_dict(self, state, *, discard_pending=False):
         window = getattr(self, "window_sampler", None)
@@ -437,7 +361,7 @@ class MultiClipMotionCommand(CommandTerm):
         self.last_logged_step[ids] = self._env.common_step_counter
 
     def _finalize_episodes(self, env_ids: torch.Tensor) -> None:
-        """Finalize real episodes before auto-reset replaces their reference frames."""
+        """Finalize diagnostics; only legacy mode updates episode-start returns."""
         ids = env_ids[self.ep_len[env_ids] > 0]
         if ids.numel() == 0:
             return
@@ -451,14 +375,7 @@ class MultiClipMotionCommand(CommandTerm):
             ids, self.ep_reward_sum[ids], self.ep_len[ids], terminated, targets,
             extrapolate=not is_window,
         )
-        party = getattr(self, "party_sampler", None)
-        if party is not None:
-            # As in PartyMimic eager resets, a simultaneous physical failure and
-            # timeout remains a failure. The pre-reset frame identifies the
-            # failed bin even if this episode began in an earlier bin.
-            end_bins = self.library.bin_of_frame(self.frame[ids])
-            party.update_episodes(self.episode_start_bin[ids], end_bins, targets, terminated)
-        elif not is_window:
+        if not is_window:
             update_bin_returns(self.bin_return, self.episode_start_bin[ids], targets, self.cfg.ema_alpha)
         self.metrics["episode_return_to_go"][ids] = targets.float()
         self.ep_len[ids] = 0
@@ -470,8 +387,6 @@ class MultiClipMotionCommand(CommandTerm):
     def _sample_frames(self, n: int) -> torch.Tensor:
         lib = self.library
         cfg = self.cfg
-        if n == 0:
-            return torch.empty(0, dtype=torch.long, device=self.device)
         if cfg.sampling_mode == "start":
             if cfg.reset_min_remaining_steps > 1:
                 indices = torch.randint(0, self.sampleable_clip_ids.numel(), (n,), device=self.device)
@@ -487,14 +402,6 @@ class MultiClipMotionCommand(CommandTerm):
             f = torch.randint(0, lib.num_frames, (n,), device=self.device)
             return torch.minimum(f, lib.last_frame_of(f) - 1).clamp_min(lib.clip_start[lib.frame_clip[f]])
         assert cfg.sampling_mode == "return"
-        if cfg.reset_sampler == "partymimic":
-            p = self.party_sampler.reset_probabilities()
-            b = torch.multinomial(p, n, replacement=True)
-            u = torch.rand(n, device=self.device)
-            self.metrics["sampling_entropy"][:] = -(p * (p + 1e-12).log()).sum() / math.log(
-                max(self.num_sampleable_bins, 2)
-            )
-            return lib.bin_start[b] + (u * (self.sample_bin_end[b] - lib.bin_start[b]).float()).long()
         if cfg.reset_sampler == "window_value":
             # Distribution/keep are refreshed only every return_horizon real
             # control steps. Reset frequency does not set their time scale.
@@ -547,9 +454,6 @@ class MultiClipMotionCommand(CommandTerm):
             # forced_frame is a public evaluation hook. Assert on-device so
             # regular GPU resets do not add a CPU synchronization point.
             torch._assert_async(self._valid_reset_frames(selected).all(), self._reset_frame_error())
-        party = getattr(self, "party_sampler", None)
-        if party is not None and self.cfg.sampling_mode == "return":
-            party.record_resets(self.library.bin_of_frame(selected))
         self.frame[env_ids] = selected
         self.clip_end[env_ids] = False
 
@@ -694,11 +598,7 @@ class MultiClipMotionCommandCfg(CommandTermCfg):
     joint_position_range: tuple[float, float] = (0.0, 0.0)
     reset_root_z_offset: float = 0.0
     sampling_mode: Literal["return", "uniform", "start"] = "return"
-    reset_sampler: Literal["legacy", "window_value", "partymimic"] = "legacy"
-    reset_diversity_clusters: int = 24
-    reset_cluster_power: float = 0.0
-    reset_failure_share: float = 0.3
-    party_cluster_state: dict | None = None  # Runtime resume topology; never a TrainConfig field.
+    reset_sampler: Literal["legacy", "window_value"] = "legacy"
     return_horizon: int = 20
     return_memory: int = 256
     # Return-based sampling: start-bin targets, mean-reward continuation at cutoffs.

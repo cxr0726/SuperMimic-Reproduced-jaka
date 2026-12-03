@@ -11,11 +11,7 @@ from pathlib import Path
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from supermimic.config import (
-    TrainConfig,
-    checkpoint_wm_representation,
-    resolve_training_observations,
-)
+from supermimic.config import TrainConfig, checkpoint_wm_representation, resolve_training_observations
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.envs.mdp.reset_sampling import reset_diagnostic_metrics
@@ -24,11 +20,7 @@ from supermimic.imagination.policy_trainer import PolicyTrainer
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.observation_layout import goal_dimension
 from supermimic.policy.nets import Critic, Policy
-from supermimic.robots.contracts import (
-    robot_contract,
-    robot_contract_differences,
-    validate_robot_contract,
-)
+from supermimic.robots.contracts import robot_contract, robot_contract_differences, validate_robot_contract
 from supermimic.robots.registry import get_robot_spec
 from supermimic.training.distributed import (
     allreduce_mean,
@@ -135,13 +127,6 @@ def load_sampler_state(command, checkpoint: dict) -> bool:
     clip-end continuation. Those estimates must not seed the new start-bin
     curriculum. Model/optimizer state and schedule restoration are independent.
     """
-    party = getattr(command, "party_sampler", None)
-    if party is not None:
-        if checkpoint.get("sampler_contract") != command.sampler_contract:
-            raise ValueError("Checkpoint PartyMimic sampler contract differs; start a new run")
-        command.load_party_sampler_state_dict(checkpoint.get("party_sampler"))
-        print("[INFO] restored PartyMimic cluster labels, episode returns, failure rates and reset history")
-        return True
     window = getattr(command, "window_sampler", None)
     if window is not None:
         if checkpoint.get("sampler_contract") != command.sampler_contract:
@@ -230,11 +215,6 @@ class Trainer:
         checkpoint = (torch.load(cfg.resume, map_location=self.device, weights_only=False)
                       if cfg.resume is not None else None)
         resolve_training_observations(cfg, checkpoint_config=checkpoint["config"] if checkpoint is not None else None)
-        if checkpoint is not None and checkpoint["config"]["env"].get("reset_sampler", "legacy") != cfg.env.reset_sampler:
-            raise ValueError("Changing the reset sampler requires a fresh run")
-        if (checkpoint is not None and cfg.env.reset_sampler == "partymimic"
-                and not isinstance(checkpoint.get("party_sampler"), dict)):
-            raise ValueError("Checkpoint is missing its PartyMimic sampler state")
         self.log_dir = Path(cfg.log_root) / cfg.run_name
         self.log_dir.mkdir(parents=True, exist_ok=True)
         if self.is_main:
@@ -274,11 +254,6 @@ class Trainer:
                 reset_root_z_offset=cfg.env.reset_root_z_offset,
                 sampling_mode=cfg.env.sampling_mode,
                 reset_sampler=cfg.env.reset_sampler,
-                reset_diversity_clusters=cfg.env.reset_diversity_clusters,
-                reset_cluster_power=cfg.env.reset_cluster_power,
-                reset_failure_share=cfg.env.reset_failure_share,
-                extra_command_kwargs=({"party_cluster_state": checkpoint["party_sampler"]}
-                                      if checkpoint is not None and cfg.env.reset_sampler == "partymimic" else {}),
                 return_horizon=cfg.env.return_horizon,
                 return_memory=cfg.env.return_memory,
                 replay_capacity=cfg.env.replay_capacity,
@@ -383,17 +358,12 @@ class Trainer:
             print(f"[INFO] actuator delay: {'ON' if delay_active else 'OFF'}, "
                   f"range=0..{cfg.env.actuator_delay_max_ms if delay_active else 0:g} ms; "
                   f"first control step immediate={cfg.env.delay_reset_first_step_no_delay}")
-            sampler_details = (f"window={cfg.env.return_horizon}, memory={cfg.env.return_memory}; "
-                               if cfg.env.reset_sampler == "window_value" else "episode-start return EMA; ")
-            print(f"[INFO] reset sampler: {cfg.env.reset_sampler}; {sampler_details}"
+            print(f"[INFO] reset sampler: {cfg.env.reset_sampler}; "
+                  f"window={cfg.env.return_horizon}, memory={cfg.env.return_memory}; "
                   f"min remaining={cfg.env.reset_min_remaining_steps} steps; "
                   f"merge tails={cfg.env.merge_short_tail_bins}, fraction={cfg.env.tail_bin_merge_fraction:g}; "
                   f"eligible bins={self.command.num_sampleable_bins}/{self.lib.num_bins}; "
                   "first-step action-rate unchanged")
-            if getattr(self.command, "party_sampler", None) is not None:
-                print(f"[INFO] PartyMimic reset shares: clusters={cfg.env.reset_diversity_clusters}, "
-                      f"cluster power={cfg.env.reset_cluster_power:g}, failure share={cfg.env.reset_failure_share:g}; "
-                      "completed physical episodes only; cached clustering is restored on resume")
             print(f"[INFO] official components: WM input running norm={cfg.world_model.input_normalization}, "
                   f"WM LayerNorm={cfg.world_model.hidden_layer_norm}/{cfg.world_model.hidden_activation}; "
                   f"termination={cfg.world_model.termination_mode}; actor running norm="
@@ -433,8 +403,6 @@ class Trainer:
         window = getattr(self.command, "window_sampler", None)
         if window is not None:
             checkpoint["window_sampler"] = self.command.window_sampler_state_dict()
-        if getattr(self.command, "party_sampler", None) is not None:
-            checkpoint["party_sampler"] = self.command.party_sampler_state_dict()
         if ema is not None:
             checkpoint.update(policy_ema=ema.state_dict(), policy_ema_updates=ema.num_updates,
                               policy_ema_decay=ema.decay)
@@ -445,8 +413,6 @@ class Trainer:
         saved_robot = ck["config"].get("robot", "g1")
         if saved_robot != self.cfg.robot:
             raise ValueError(f"Checkpoint robot {saved_robot!r} differs from {self.cfg.robot!r}")
-        if ck["config"]["env"].get("reset_sampler", "legacy") != self.cfg.env.reset_sampler:
-            raise ValueError("Changing the reset sampler requires a fresh run")
         saved_anchor = ck["config"].get("env", {}).get("anchor_obs", False)
         if saved_anchor != self.cfg.env.anchor_obs:
             raise ValueError(
@@ -511,10 +477,6 @@ class Trainer:
                 actual, expected = ck["wm"].get(name), getattr(self.wm, name)
                 if not isinstance(actual, torch.Tensor) or not torch.equal(actual.to(expected), expected):
                     raise ValueError(f"Checkpoint WM {name} differs from the simulator action mapping")
-        if getattr(self.command, "party_sampler", None) is not None:
-            if ck.get("sampler_contract") != self.command.sampler_contract:
-                raise ValueError("Checkpoint PartyMimic sampler contract differs; start a new run")
-            self.command.party_sampler.validate_state_dict(ck.get("party_sampler"))
         if getattr(self.command, "window_sampler", None) is not None:
             if ck.get("sampler_contract") != self.command.sampler_contract:
                 raise ValueError("Checkpoint window-value sampler contract differs; start a new run")
@@ -671,22 +633,6 @@ class Trainer:
                         self.writer.add_scalar("sampler/window_updates", window.num_updates, it)
                         self.writer.add_scalar("sampler/visited_bin_fraction", float((window.count > 0).float().mean()), it)
                         self.writer.add_scalar("sampler/max_probability", float(window.probabilities.max()), it)
-                    party = getattr(self.command, "party_sampler", None)
-                    if party is not None:
-                        self.writer.add_scalar("sampler/max_probability", float(party.probabilities.max()), it)
-                        self.writer.add_scalar("sampler/failure_mass", float(party.failure.sum()), it)
-                        self.writer.add_scalar("sampler/completed_episode_batches", party.num_updates, it)
-                        self.writer.add_scalar("sampler/reset_batches", party.num_samples, it)
-                        self.writer.add_scalar("sampler/reset_count", int(party.reset_count.sum()), it)
-                        self.writer.add_scalar("sampler/visited_reset_bin_fraction",
-                                               float((party.reset_count[self.command.sampleable_bins] > 0).float().mean()), it)
-                        labels = party.cluster_labels[self.command.sampleable_bins]
-                        for key, weights in (("probability", party.probabilities), ("actual_reset_share", party.reset_count.float())):
-                            masses = torch.zeros(max(party.cfg.clusters, 1), device=self.device).scatter_add_(
-                                0, labels, weights[self.command.sampleable_bins])
-                            masses /= masses.sum().clamp_min(1e-12)
-                            for cluster, mass in enumerate(masses.tolist()):
-                                self.writer.add_scalar(f"sampler/cluster_{key}/{cluster:02d}", mass, it)
                     if cfg.world_model.input_normalization:
                         self.writer.add_scalar("normalization/wm_count", int(self.wm.state_normalizer.count), it)
                     if cfg.policy.running_normalization:

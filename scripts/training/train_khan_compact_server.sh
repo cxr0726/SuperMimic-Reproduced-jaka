@@ -17,10 +17,6 @@ LEARNER_FUSION=1
 REPLAY_SAMPLING=''
 OPTIMIZER=adam
 WM_REPRESENTATION=''
-RESET_SAMPLER=''
-RESET_DIVERSITY_CLUSTERS=''
-RESET_CLUSTER_POWER=''
-RESET_FAILURE_SHARE=''
 ACTUATOR_DELAY=True
 ANKLE_ACTION_SECOND_DIFF_WEIGHT=-0.02
 ACTION_MODE=default
@@ -62,15 +58,11 @@ starting at the third control step in each episode.
 Reset clearance remains 0.05 m and first-step action-rate is unchanged. Every
 incomplete final bin is merged into the previous bin. Physical reset requires
 at least 32 remaining reference steps. Activation recomputation remains disabled.
-Fresh Khan runs retain window-value reset sampling every 20 physical steps
-(memory 256). --reset-sampler partymimic opts into cluster-balanced resets:
-24 motion clusters, cluster power 0 and recent-failure share 0.3 when enabled.
-Its return and failure statistics come from completed physical episodes.
-Use --reset-sampler legacy for the earlier sampler.
-Omitted sampler settings inherit the saved values on resume. This branch uses
+This branch uses window-value sampling every 20 physical steps (memory 256),
 WM input running normalization + LayerNorm/GELU, analytic soft termination,
 actor obs/goal running normalization, Actor/Critic LayerNorm/GELU and critic upper bounds (11.2 by default).
-Bootstrap successors are clamped to the source clip; physical reset timing is unchanged.
+Bootstrap successors are clamped to the source clip; physical reset timing is unchanged. Use a fresh
+run; pre-port checkpoints are incompatible.
 Reference FK compilation is opt-in;
 its effect on total training throughput depends on the target GPU.
 
@@ -101,10 +93,6 @@ Options:
   --replay-sampling MODE    cdf (default) or multinomial; same legal-pair distribution
   --optimizer MODE          adam (default) or muon; selects WM, Actor and Critic together
   --wm-representation MODE  partymimic or legacy; fresh runs use partymimic, resumes inherit the checkpoint
-  --reset-sampler MODE       window_value (fresh default), partymimic or legacy; resumes inherit checkpoint
-  --reset-diversity-clusters N  Party motion clusters (when enabled: 24); 0 disables cluster balancing
-  --reset-cluster-power FLOAT   Party cluster mass exponent in [0,1] (when enabled: 0)
-  --reset-failure-share FLOAT   Party recent-failure reset share in [0,1] (when enabled: 0.3)
   --resume PATH              Restore a Khan checkpoint with matching data/configuration/assets
   --stop-after-iterations N  Optional execution limit; retains the 320k LR schedule
   --dry-run                 Check paths and print command without executing Python or training
@@ -122,8 +110,6 @@ HELP
 die() { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 need_value() { (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die "$1 requires a value"; }
 positive_integer() { [[ "$1" =~ ^[1-9][0-9]*$ ]]; }
-nonnegative_integer() { [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]; }
-unit_interval_decimal() { [[ "$1" =~ ^(0([.][0-9]*)?|[.][0-9]+|1([.]0*)?)$ ]]; }
 
 while (($#)); do
     case "$1" in
@@ -134,10 +120,6 @@ while (($#)); do
             need_value "$@"
             [[ "$2" == partymimic || "$2" == legacy ]] || die '--wm-representation expects partymimic or legacy'
             WM_REPRESENTATION="$2"; shift 2 ;;
-        --reset-sampler) need_value "$@"; RESET_SAMPLER="$2"; shift 2 ;;
-        --reset-diversity-clusters) need_value "$@"; RESET_DIVERSITY_CLUSTERS="$2"; shift 2 ;;
-        --reset-cluster-power) need_value "$@"; RESET_CLUSTER_POWER="$2"; shift 2 ;;
-        --reset-failure-share) need_value "$@"; RESET_FAILURE_SHARE="$2"; shift 2 ;;
         --reference-fk-compile) REFERENCE_FK_COMPILE=1; shift ;;
         --no-reference-fk-compile) REFERENCE_FK_COMPILE=0; shift ;;
         --resume) need_value "$@"; RESUME="$2"; shift 2 ;;
@@ -171,14 +153,6 @@ while (($#)); do
 done
 
 positive_integer "$NUM_ENVS" || die '--num-envs must be a positive integer'
-[[ -z "$RESET_SAMPLER" || "$RESET_SAMPLER" == partymimic || "$RESET_SAMPLER" == window_value || "$RESET_SAMPLER" == legacy ]] || \
-    die '--reset-sampler must be partymimic, window_value or legacy'
-[[ -z "$RESET_DIVERSITY_CLUSTERS" ]] || nonnegative_integer "$RESET_DIVERSITY_CLUSTERS" || \
-    die '--reset-diversity-clusters must be a nonnegative integer (0 disables cluster balancing)'
-[[ -z "$RESET_CLUSTER_POWER" ]] || unit_interval_decimal "$RESET_CLUSTER_POWER" || \
-    die '--reset-cluster-power must be a decimal in [0, 1]'
-[[ -z "$RESET_FAILURE_SHARE" ]] || unit_interval_decimal "$RESET_FAILURE_SHARE" || \
-    die '--reset-failure-share must be a decimal in [0, 1]'
 [[ "$ANKLE_ENCODER_BIAS_HALF_RANGE" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)$ ]] || \
     die '--ankle-encoder-bias must be a nonnegative decimal in radians'
 [[ -z "$REPLAY_SAMPLING" || "$REPLAY_SAMPLING" == cdf || "$REPLAY_SAMPLING" == multinomial ]] || die '--replay-sampling must be cdf or multinomial'
@@ -275,25 +249,12 @@ fi
 if [[ -n "$WM_REPRESENTATION" ]]; then
     command+=(--world-model.state-spec.representation "$WM_REPRESENTATION")
 fi
-# Leave omitted sampler settings to TrainConfig, especially when resuming.
-if [[ -n "$RESET_SAMPLER" ]]; then
-    command+=(--env.reset-sampler "$RESET_SAMPLER")
-fi
-if [[ -n "$RESET_DIVERSITY_CLUSTERS" ]]; then
-    command+=(--env.reset-diversity-clusters "$RESET_DIVERSITY_CLUSTERS")
-fi
-if [[ -n "$RESET_CLUSTER_POWER" ]]; then
-    command+=(--env.reset-cluster-power "$RESET_CLUSTER_POWER")
-fi
-if [[ -n "$RESET_FAILURE_SHARE" ]]; then
-    command+=(--env.reset-failure-share "$RESET_FAILURE_SHARE")
-fi
 if [[ -n "$STOP_AFTER" ]]; then
     command+=(--schedule.stop-after-iterations "$STOP_AFTER")
 fi
 if [[ -n "$RESUME" ]]; then
     command+=(--resume "$RESUME")
-    printf '[INFO] Resume inherits omitted sampler settings; saved sampler state, normalization, architecture, action, reward and context layout must match.\n'
+    printf '[INFO] Resume requires matching window sampler, normalization, architecture, action, reward and context layout; pre-port checkpoints require a fresh run.\n'
 fi
 
 printf '[INFO] Khan compact library: %s\n' "$LIBRARY"
@@ -310,11 +271,7 @@ fi
 printf '[INFO] Khan observations: future/history 5/5; goal 155; policy 465; activation recomputation: OFF\n'
 printf '[INFO] Actor hidden defaults: encoder 1024/512/256; decoder 2048/1024/512/256; EMA decay 0.995; training uses live, inference auto-selects EMA\n'
 printf '[INFO] Actor/Critic hidden blocks: Linear -> LayerNorm -> GELU; bootstrap successor: source-clip clamped\n'
-printf '[INFO] Fresh Khan reset default: window_value sampler; horizon 20; memory 256; PartyMimic cluster/failure allocation is opt-in\n'
-printf '[INFO] PartyMimic defaults when enabled: clusters 24; cluster power 0; failure share 0.3\n'
-printf '[INFO] Reset sampler selection: %s; clusters=%s; cluster power=%s; failure share=%s; auto settings resolve in TrainConfig and inherit checkpoint values on resume\n' \
-    "${RESET_SAMPLER:-auto}" "${RESET_DIVERSITY_CLUSTERS:-auto}" "${RESET_CLUSTER_POWER:-auto}" "${RESET_FAILURE_SHARE:-auto}"
-printf '[INFO] Network defaults: WM input running norm + LayerNorm/GELU; analytic soft termination; actor obs/goal running norm; critic upper bound %s\n' "$CRITIC_UPPER_BOUND"
+printf '[INFO] Official port defaults: window_value sampler; horizon 20; memory 256; WM input running norm + LayerNorm/GELU; analytic soft termination; actor obs/goal running norm; critic upper bound %s\n' "$CRITIC_UPPER_BOUND"
 if [[ "$ACTION_MODE" == default ]]; then
     printf '[INFO] Actions: default; PD target=q_default + 0.5*actor_output; reference skip OFF\n'
 else

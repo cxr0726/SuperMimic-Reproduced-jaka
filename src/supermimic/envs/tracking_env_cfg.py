@@ -100,10 +100,7 @@ class SuperMimicEnvCfgArgs:
     wm_delay_history: bool = False  # Record sampling context for delayed learner updates.
     reset_root_z_offset: float | None = None
     sampling_mode: str = "return"  # return | uniform | start
-    reset_sampler: str = "legacy"  # legacy | window_value | partymimic; training selects window_value
-    reset_diversity_clusters: int = 24
-    reset_cluster_power: float = 0.0
-    reset_failure_share: float = 0.3
+    reset_sampler: str = "legacy"  # legacy | window_value (new training selects window_value)
     return_horizon: int = 20
     return_memory: int = 256
     replay_capacity: int = 1000
@@ -281,9 +278,6 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             joint_position_range=(-0.1, 0.1) if a.reset_noise else (0.0, 0.0),
             sampling_mode=a.sampling_mode,  # type: ignore[arg-type]
             reset_sampler=a.reset_sampler,  # type: ignore[arg-type]
-            reset_diversity_clusters=a.reset_diversity_clusters,
-            reset_cluster_power=a.reset_cluster_power,
-            reset_failure_share=a.reset_failure_share,
             return_horizon=a.return_horizon,
             return_memory=a.return_memory,
             reset_root_z_offset=a.reset_root_z_offset,
