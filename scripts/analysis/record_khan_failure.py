@@ -27,6 +27,7 @@ from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.envs.sim_context import SimContext
 from supermimic.envs.state_io import StateIO
 from supermimic.eval.benchmark import load_policy_from_checkpoint
+from supermimic.robots.contracts import checkpoint_clip_scoring
 from supermimic.robots.registry import get_robot_spec
 from supermimic.world_model.state_spec import from_mujoco_state
 
@@ -49,9 +50,11 @@ def record(ckpt: Path, npz_dir: Path, out_dir: Path, clips: list[str], seconds: 
     selected = [names.index(name) for name in clips]
     ids = torch.tensor(selected, dtype=torch.long, device=device)
     args = SuperMimicEnvCfgArgs(
+        score_last_frame_once=checkpoint_clip_scoring(config["env"]),
         npz_files=files, num_envs=len(files), robot=spec.name,
         history_length=policy.cfg.history, future_frames=config["env"]["future_frames"],
         observation_layout=policy.cfg.observation_layout,
+        sdk_target_limits=config["env"].get("sdk_target_limits", False),
         anchor_obs=config["env"].get("anchor_obs", False), episode_length_s=1e5,
         action_noise_std=0.0, obs_noise=False, reset_noise=False, domain_randomization=False,
         actuator_delay=False, reset_root_z_offset=config["env"].get("reset_root_z_offset"),

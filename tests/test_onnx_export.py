@@ -51,6 +51,19 @@ def _metadata(path):
     return model, {item.key: item.value for item in model.metadata_props}
 
 
+def test_poststep_actor_exports_but_cannot_run_with_source_frame_physics(checkpoint, tmp_path):
+    from supermimic.deployment.onnx_export import export_policy
+    from supermimic.eval.benchmark import load_policy_from_checkpoint, run_benchmark
+
+    path, _, saved = checkpoint
+    saved["config"]["env"]["reference_timing"] = "post_step"
+    torch.save(saved, path)
+    actor, _ = load_policy_from_checkpoint(path, "cpu")
+    export_policy(path, tmp_path / "poststep.onnx", validation_samples=2)
+    with pytest.raises(ValueError, match="post_step"):
+        run_benchmark(actor, ["unused.npz"], device="cpu", robot="khan_mini")
+
+
 def test_export_rejects_older_collision_model_even_with_equivalent_range_spelling(checkpoint, tmp_path):
     from supermimic.deployment.onnx_export import export_policy
 
@@ -209,6 +222,9 @@ def test_export_keeps_unclipped_normalized_action_semantics(checkpoint, tmp_path
         linear[-1].weight.zero_()
         linear[-1].bias.copy_(torch.linspace(-3., 3., 27))
     saved["policy"] = policy.state_dict()
+    env = saved["config"]["env"]
+    env["sdk_target_limits"] = True
+    saved["robot_contract"] = robot_contract("khan_mini", "isaac_khan", env_config=env)
     torch.save(saved, ckpt)
     output = tmp_path / "raw_actions.onnx"
     export_policy(ckpt, output, validation_samples=2)
@@ -216,6 +232,15 @@ def test_export_keeps_unclipped_normalized_action_semantics(checkpoint, tmp_path
     action = session.run(["actions"], {"obs": np.zeros((1, 620), dtype=np.float32)})[0]
     np.testing.assert_allclose(action[0], np.linspace(-3., 3., 27), atol=1e-6)
     assert action.min() < -1 and action.max() > 1
+    _, metadata = _metadata(output)
+    action_contract = json.loads(metadata["onnx_deployment_schema"])["action"]
+    bounds = action_contract["caller_pd_target_limits"]
+    assert action_contract["clip"] is None
+    assert bounds == saved["robot_contract"]["simulation_schema"]["pd_target_limits"]
+    assert bounds["joint_names"] == metadata["joint_names"].split(",")
+    for i, name in enumerate(bounds["joint_names"]):
+        if "ankle" in name:
+            assert (bounds["lower"][i], bounds["upper"][i]) == (-2., 2.)
 
 
 def test_export_rejects_nonfinite_actor_weights(checkpoint, tmp_path):

@@ -14,6 +14,7 @@ from supermimic.envs import SuperMimicEnvCfgArgs, make_env, make_env_cfg
 from supermimic.envs.actions import NoisyJointPositionActionCfg
 from supermimic.envs.state_io import StateIO
 from supermimic.robots.contracts import robot_contract
+from supermimic.robots.khan_target_limits import sdk_target_bounds
 from supermimic.robots.registry import get_robot_spec
 from supermimic.world_model.dynamics import DynamicsMLP
 from supermimic.world_model.state_spec import StateSpec, StateSpecCfg
@@ -39,6 +40,24 @@ def _cfg(**kwargs):
 
 def _actuators(cfg):
     return cfg.scene.entities["robot"].articulation.actuators
+
+
+def test_sdk_target_limits_follow_joint_names_instead_of_deployment_indices():
+    names = get_robot_spec("khan_mini").joint_names
+    lower, upper = sdk_target_bounds(names[::-1])
+    limits = dict(zip(names[::-1], zip(lower, upper), strict=True))
+    cfg = _cfg(sdk_target_limits=True)
+    assert cfg.actions["joint_pos"].clip == limits
+    assert _cfg().actions["joint_pos"].clip is None
+    for side in ("Left", "Right"):
+        assert limits[f"{side}_wrist_yaw_joint"] == (0.0, 1.57)
+        assert limits[f"{side}_hip_roll_joint"] == (-0.52, 2.35)
+        assert limits[f"{side}_ankle_roll_joint"] == (-2.0, 2.0)
+        assert limits[f"{side}_ankle_pitch_joint"] == (-2.0, 2.0)
+    assert limits["waist_yaw_joint"] == (-2.0, 3.57)
+    assert limits["Neck_pitch_joint"] == (-0.61, 0.61)
+    with pytest.raises(ValueError, match="27 named Khan joints"):
+        sdk_target_bounds(names[:-1] + names[:1])
 
 
 def _three_channel_action(owned=(0, 1, 2)):
@@ -177,10 +196,10 @@ def test_fresh_reset_targets_bypass_first_control_step_then_resume_lags():
         npz_files=[str(NPZ)], robot="khan_mini", context_layout="khan_dr_v1",
         num_envs=8, replay_capacity=32,
         actuator_delay=True, delay_reset_first_step_no_delay=True,
+        sdk_target_limits=True,
         action_noise_std=.11, obs_noise=False, reset_noise=False,
         domain_randomization=True, sampling_mode="start", seed=37,
     ))
-    cfg.actions["joint_pos"].clip = {".*": (-.13, .13)}
     env = ManagerBasedRlEnv(cfg, device="cuda:0")
     try:
         command = env.command_manager.get_term("motion")
@@ -196,11 +215,14 @@ def test_fresh_reset_targets_bypass_first_control_step_then_resume_lags():
         buffer.set_lags(lag)
         bias = torch.linspace(-.02, .03, 27, device=env.device).expand(8, -1)
         robot.data.encoder_bias[:] = bias
-        action0 = torch.linspace(-.6, .6, 27, device=env.device).expand(8, -1)
+        action0 = torch.linspace(-12., 12., 27, device=env.device).expand(8, -1)
         env.action_manager.process_action(action0)
         torch.testing.assert_close(term.raw_action, action0, rtol=0, atol=0)
         assert torch.count_nonzero(term.executed_raw - action0) > 0
-        processed0 = (term.executed_raw * term._scale + term._offset).clamp(-.13, .13)
+        lower, upper = torch.tensor(sdk_target_bounds(term.target_names), device=env.device)
+        requested0 = term.executed_raw * term._scale + term._offset
+        processed0 = requested0.clamp(lower, upper)
+        assert (processed0 != requested0).any() and (processed0 == requested0).any()
         expected0 = processed0 - bias[:, term._target_ids]
         expected0 = expected0[:, group.target_ids]
         pointer = buffer._buffer._pointer
@@ -226,7 +248,7 @@ def test_fresh_reset_targets_bypass_first_control_step_then_resume_lags():
 
         # At a1, exactly lag physics substeps still execute a0 (0..4 substeps).
         env.action_manager.process_action(-action0)
-        expected1 = ((term.executed_raw * term._scale + term._offset).clamp(-.13, .13)
+        expected1 = ((term.executed_raw * term._scale + term._offset).clamp(lower, upper)
                      - bias[:, term._target_ids])[:, group.target_ids]
         for substep in range(4):
             env.action_manager.apply_action()

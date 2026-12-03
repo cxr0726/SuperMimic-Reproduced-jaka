@@ -335,7 +335,8 @@ class ReplayBuffer:
     ) -> StartBatch:
         """Sample logged states, optionally requiring a full reference horizon.
 
-        ``clip_last[c]`` is the inclusive global final frame of clip ``c``.
+        The bound ``clip_last[c]`` must satisfy ``source + horizon <= bound``;
+        single-score source-frame training passes L+1, older runs pass L.
         The stored clip IDs avoid a large per-reference-frame lookup table.
         Eligibility concerns reference
         availability, not future replay rows: imagination may continue beyond

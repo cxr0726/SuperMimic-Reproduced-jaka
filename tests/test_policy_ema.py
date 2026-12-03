@@ -307,6 +307,7 @@ def _checkpoint_trainer(tmp_path):
     # This checkpoint fixture uses toy Linear modules rather than the new
     # normalized WM. Describe their historical training semantics explicitly.
     trainer.cfg.world_model = WorldModelCfg()
+    trainer.cfg.env.sdk_target_limits = False
     trainer.cfg.policy.running_normalization = False
     trainer.cfg.policy_trainer.critic_value_bound = False
     trainer.cfg.env.reset_sampler = "legacy"

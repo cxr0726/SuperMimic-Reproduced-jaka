@@ -72,11 +72,21 @@ def test_saved_nondefault_delay_and_reset_semantics_are_validated():
         validate_robot_contract(checkpoint, "khan_mini")
 
 
+def test_new_clip_scoring_is_checked_against_saved_physical_contract():
+    env = {"score_last_frame_once": True}
+    contract = robot_contract("khan_mini", env_config=env)
+    assert contract["simulation_schema"]["score_last_frame_once"] is True
+    validate_robot_contract({"config": {"env": env}, "robot_contract": contract}, "khan_mini")
+    with pytest.raises(ValueError, match="simulation_schema"):
+        validate_robot_contract({"config": {"env": {}}, "robot_contract": contract}, "khan_mini")
+
+
 @pytest.mark.parametrize("field,value", [
     ("actuator_delay", False), ("actuator_delay_max_ms", 10.0),
     ("reset_root_z_offset", 0.0), ("domain_randomization", False),
     ("action_noise_std", 0.1),
     ("ankle_action_second_diff_weight", -0.02),
+    ("score_last_frame_once", False),
 ])
 def test_resume_rejects_changed_delay_or_reset_before_loading_weights(tmp_path, field, value):
     from dataclasses import asdict

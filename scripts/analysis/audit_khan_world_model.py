@@ -34,7 +34,7 @@ def load_model(path: Path):
     # The audit scores root and joint states only, so no robot FK is required.
     heads = SimpleNamespace(num_joints=config["policy"]["num_joints"])
     mapping = ({name: checkpoint["wm"][name] for name in ("action_scale", "action_offset")}
-               if cfg.input_normalization else {})
+               if cfg.uses_action_mapping else {})
     wm = WorldModel(cfg, heads, "cpu", **mapping)
     wm.load_state_dict(checkpoint["wm"])
     return wm.eval()

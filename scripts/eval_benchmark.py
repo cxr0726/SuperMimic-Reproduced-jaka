@@ -88,6 +88,7 @@ def main(ckpt: Path, npz_dir: Path | None = None, clips: list[str] | None = None
         "robot_contract": robot_contract(robot.name, observation_layout=policy.cfg.observation_layout,
                                          env_config=cfg["env"]),
         "protocol": {"seed": 0, "start_frame": 0, "episodes_per_clip": 1,
+                     "score_last_frame_once": cfg["env"].get("score_last_frame_once", False),
                      "noise": False, "domain_randomization": False, "actuator_delay": False,
                      "deterministic_policy": True, "bitwise_physics_guaranteed": False,
                      "reset_root_z_offset": cfg["env"].get("reset_root_z_offset")},

@@ -41,6 +41,15 @@ def checkpoint_foot_tracking(config: dict) -> bool:
     return checkpoint_context_layout(config) == "khan_dr_v3" if saved is None else saved
 
 
+def checkpoint_clip_scoring(env_config: dict) -> bool:
+    """Select the saved source-frame protocol before constructing a simulator or learner."""
+    timing = env_config.get("reference_timing")
+    if timing not in (None, "legacy"):
+        raise ValueError(f"Checkpoint reference_timing={timing!r} requires its matching training branch. "
+                         "This branch scores physical transitions against the source frame.")
+    return env_config.get("score_last_frame_once", False)
+
+
 def robot_contract(robot: RobotName, observation_layout: str = "auto", *, env_config: dict | None = None) -> dict:
     spec = get_robot_spec(robot)
     reward_config = asdict(TrackingRewardCfg.for_joint_names(spec.joint_names))
@@ -236,6 +245,20 @@ def robot_contract(robot: RobotName, observation_layout: str = "auto", *, env_co
                 "first_scored_control_step": 3,
                 "physical_and_imagined": True,
             }
+        if env_config.get("sdk_target_limits", False):
+            from supermimic.robots.khan_target_limits import sdk_target_bounds
+
+            lower, upper = sdk_target_bounds(spec.joint_names)
+            contract["simulation_schema"]["pd_target_limits"] = {
+                "profile": "sdk_real_pr2",
+                "units": "rad",
+                "joint_names": list(spec.joint_names),
+                "lower": list(lower), "upper": list(upper),
+                "stage": "after_action_affine_before_encoder_bias_and_delay",
+                "last_action": "raw_policy_output",
+            }
+        if env_config.get("score_last_frame_once", False):
+            contract["simulation_schema"]["score_last_frame_once"] = True
         if layout == "isaac_khan":
             contract["observation_schema"] = {
                 "future_frames": 5, "history": 5, "goal_dim": 155, "policy_dim": 465,

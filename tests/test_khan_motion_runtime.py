@@ -199,7 +199,8 @@ def fake_env(num_joints):
 
 
 @pytest.mark.parametrize("num_joints", [27, 29])
-def test_dynamic_state_context_and_recorder_terminal_rows(num_joints):
+@pytest.mark.parametrize("single_score", [False, True])
+def test_dynamic_state_context_and_recorder_terminal_rows(num_joints, single_score):
     env = fake_env(num_joints)
     io = StateIO(env)
     original = io.read()
@@ -215,7 +216,9 @@ def test_dynamic_state_context_and_recorder_terminal_rows(num_joints):
     torch.testing.assert_close(xi[:, 0], torch.tensor([0.6, 0.9]))
     torch.testing.assert_close(xi[:, 1:1 + num_joints], env.scene["robot"].data.encoder_bias)
     torch.testing.assert_close(xi[:, -3:], torch.zeros(2, 3))
-    command = SimpleNamespace(frame=torch.tensor([0, 1]), library=SimpleNamespace(frame_clip=torch.tensor([0, 0])))
+    library = SimpleNamespace(frame_clip=torch.tensor([0, 0]), score_last_frame_once=single_score,
+                              last_frame_of=lambda f: torch.ones_like(f))
+    command = SimpleNamespace(frame=torch.tensor([0, 1]), library=library)
     env.command_manager = SimpleNamespace(get_term=lambda _name: command)
     action = torch.zeros(2, num_joints)
     env.action_manager = SimpleNamespace(action=action, get_term=lambda _name: SimpleNamespace(executed_raw=action))
@@ -228,6 +231,8 @@ def test_dynamic_state_context_and_recorder_terminal_rows(num_joints):
     assert recorder.buffer.a.shape == (2, 8, num_joints)
     assert recorder.buffer.xi.shape == (2, 8, num_joints + 4)
     assert bool(recorder.buffer.terminal[0, 1])
+    assert recorder.buffer.frame[0, :2].tolist() == [0, int(single_score)]
+    assert recorder.buffer.done[0, :2].tolist() == [float(not single_score), 1.0]
     assert recorder.buffer.size == 2
     ids = torch.tensor([1])
     recorder._write_rows(ids, torch.zeros(1))

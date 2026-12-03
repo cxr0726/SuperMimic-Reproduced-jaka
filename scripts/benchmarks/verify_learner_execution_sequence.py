@@ -249,11 +249,11 @@ def main():
         # Probe before installing the training hooks: this must not consume an
         # entry from any controlled training sequence.
         start = buffer.sample_starts(32, cfg.policy_trainer.history, horizon=cfg.policy_trainer.horizon,
-                                     clip_last=trainer.lib.clip_last)
+                                     clip_last=trainer.lib.rollout_end)
         data = probes(trainer, start)
         with torch.no_grad():
             action = trainer.policy(data["obs"], data["goal"]).detach()
-        sequence = _prepare_sequence(buffer, cfg, trainer.lib.clip_last, args.updates, ratio,
+        sequence = _prepare_sequence(buffer, cfg, trainer.lib.rollout_end, args.updates, ratio,
                                      args.sequence_seed, original_permutation)
         report["sample_sequence_sha256"] = _state_hash({"tables": {
             "wm_env": sequence.windows[0].cpu(), "wm_slot": sequence.windows[1].cpu(),

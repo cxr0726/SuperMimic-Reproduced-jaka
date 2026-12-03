@@ -115,7 +115,7 @@ def main():
         selections = {
             "windows": buffer.prepare_windows(cfg.wm_trainer.window),
             "starts": buffer.prepare_starts(cfg.policy_trainer.history, horizon=cfg.policy_trainer.horizon,
-                                            clip_last=trainer.lib.clip_last),
+                                            clip_last=trainer.lib.rollout_end),
         }
         generator = torch.Generator(device=args.device).manual_seed(831)
         fixed = {}
@@ -133,7 +133,7 @@ def main():
         buffer._sample_from_selection = fixed_draw
         torch.randperm = lambda n, *, device=None, **kwargs: torch.arange(n, device=device)
         start = buffer.sample_starts(32, cfg.policy_trainer.history, horizon=cfg.policy_trainer.horizon,
-                                     clip_last=trainer.lib.clip_last)
+                                     clip_last=trainer.lib.rollout_end)
         data = probes(trainer, start)
         with torch.no_grad():
             action = trainer.policy(data["obs"], data["goal"]).detach()

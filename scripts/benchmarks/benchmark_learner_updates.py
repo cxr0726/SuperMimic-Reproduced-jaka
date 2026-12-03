@@ -158,7 +158,7 @@ def _prefill(trainer, steps):
     windows = trainer.buffer.prepare_windows(trainer.cfg.wm_trainer.window)
     starts = trainer.buffer.prepare_starts(
         trainer.cfg.policy_trainer.history, horizon=trainer.cfg.policy_trainer.horizon,
-        clip_last=trainer.lib.clip_last,
+        clip_last=trainer.lib.rollout_end,
     )
     return {"steps": steps, "wall_ms": (time.perf_counter() - begin) * 1000,
             "replay_rows": trainer.buffer.size, "valid_windows": int(windows.count),

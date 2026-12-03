@@ -20,7 +20,7 @@ from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
 
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
-from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.robots.contracts import checkpoint_clip_scoring, checkpoint_context_layout, checkpoint_foot_tracking
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -56,11 +56,13 @@ def main(
     policy, cfg = load_policy_from_checkpoint(ckpt, device, policy_weights=policy_weights)
     robot = get_robot_spec(cfg.get("robot", "g1"))
     args = SuperMimicEnvCfgArgs(
+        score_last_frame_once=checkpoint_clip_scoring(cfg["env"]),
         npz_files=[str(library)], robot=robot.name, num_envs=num_envs,
         future_frames=cfg["env"]["future_frames"], history_length=policy.cfg.history,
         observation_layout=policy.cfg.observation_layout, episode_length_s=1.0e5,
         context_layout=checkpoint_context_layout(cfg),
         foot_tracking=checkpoint_foot_tracking(cfg),
+        sdk_target_limits=cfg["env"].get("sdk_target_limits", False),
         action_noise_std=0.0, obs_noise=False, reset_noise=False,
         domain_randomization=False, actuator_delay=False,
         reset_root_z_offset=cfg["env"].get("reset_root_z_offset"),

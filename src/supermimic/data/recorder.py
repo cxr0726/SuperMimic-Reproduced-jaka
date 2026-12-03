@@ -102,9 +102,16 @@ class ReplayRecorder(RecorderTerm):
             return
         env = self._env
         terminated = env.reset_terminated[env_ids].float()
-        self._write_rows(env_ids, terminated)
-        # Terminal row: the state reached by the last action (no transition out of it).
         cmd = self.command
+        # sample_windows reads each failure target from the destination row.
+        # The source of the last action is live; only its sentinel can be failed.
+        single_score = getattr(cmd.library, "score_last_frame_once", False)
+        self._write_rows(env_ids, torch.zeros_like(terminated) if single_score else terminated)
+        # Terminal row: the state reached by the last action (no transition out of it).
+        frame = cmd.frame[env_ids]
+        if single_score:
+            source = self.prev_frame[env_ids]
+            frame = torch.minimum(source + 1, cmd.library.last_frame_of(source))
         s_next = self.state_io.read()[env_ids]
         zeros_a = torch.zeros(env_ids.numel(), self.action_dim, device=env.device)
         self.buffer.add(
@@ -115,8 +122,8 @@ class ReplayRecorder(RecorderTerm):
             xi=self.prev_xi[env_ids],
             r=torch.zeros(env_ids.numel(), device=env.device),
             done=terminated,
-            frame=cmd.frame[env_ids],
-            clip=cmd.library.frame_clip[cmd.frame[env_ids]],
+            frame=frame,
+            clip=self.prev_clip[env_ids],
             terminal=torch.ones(env_ids.numel(), dtype=torch.bool, device=env.device),
             ep_start=torch.zeros(env_ids.numel(), dtype=torch.bool, device=env.device),
         )

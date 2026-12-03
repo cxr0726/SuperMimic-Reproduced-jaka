@@ -24,6 +24,7 @@ from supermimic.envs.mdp.motion_library import discover_npz, read_npz_reference
 from supermimic.envs.state_io import StateIO
 from supermimic.envs.tracking_env_cfg import make_env_cfg
 from supermimic.eval.benchmark import load_policy_from_checkpoint
+from supermimic.robots.contracts import checkpoint_clip_scoring
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -37,8 +38,10 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
            velocity_reference: Path | None = None, reset_root_z_offset: float | None = None) -> dict:
     mode = "continuous_no_fall_reset" if continuous else "benchmark_stop"
     args = SuperMimicEnvCfgArgs(
+        score_last_frame_once=checkpoint_clip_scoring(getattr(policy, "checkpoint_env", {})),
         npz_files=[str(path)], robot="khan_mini", num_envs=1, future_frames=5,
         history_length=5, observation_layout="isaac_khan", anchor_obs=False,
+        sdk_target_limits=getattr(policy, "checkpoint_sdk_target_limits", False),
         episode_length_s=1e5, action_noise_std=0, obs_noise=False, reset_noise=False,
         domain_randomization=False, sampling_mode="start", record_transitions=False, seed=0,
         actuator_delay=False, reset_root_z_offset=reset_root_z_offset,
@@ -57,10 +60,8 @@ def record(policy, path: Path, out: Path, device: str, continuous: bool = False,
         obs, _ = env.reset()
         frame_count = lib.clips[0].length
         initial_frame_offset = int(cmd.frame[0] - lib.clip_start[0])
-        # clip_end is latched by the command update and observed by the next
-        # termination check. Current reset(dt=0) starts at frame0; older source
-        # advanced to frame1 during reset. Retain the actual repository protocol.
-        expected_steps = frame_count + 1 - initial_frame_offset
+        # Historical checkpoints consume the final source frame twice.
+        expected_steps = frame_count + int(not args.score_last_frame_once) - initial_frame_offset
         max_reward = env.step_dt * sum(max(0., term.weight) for term in cfg.rewards.values())
         alternate_velocity = None
         if velocity_reference is not None:

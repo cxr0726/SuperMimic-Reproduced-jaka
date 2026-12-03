@@ -126,7 +126,10 @@ def main() -> None:
         # Current reset starts at frame 0; clip_end is observed by the next
         # termination check, so a complete episode may execute frames+1 steps.
         # Older snapshots started at frame 1 and executed frames steps.
-        assert 0 < clip.steps <= clip.frames + 1
+        if cfg["env"].get("score_last_frame_once", False):
+            assert 0 < clip.steps <= clip.frames and (clip.failed or clip.steps == clip.frames)
+        else:
+            assert 0 < clip.steps <= clip.frames + 1
         assert clip.fail_step == (clip.steps if clip.failed else -1)
         assert math.isfinite(clip.norm_return)
         assert all(math.isfinite(value) for value in clip.terms.values())

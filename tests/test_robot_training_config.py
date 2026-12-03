@@ -244,3 +244,42 @@ def test_checkpoint_rejects_robot_mismatch_before_loading_parameters(tmp_path, r
     # No models or optimizers exist on this object: the robot check must run first.
     with pytest.raises(ValueError, match="Checkpoint robot"):
         trainer.load(path)
+
+
+def test_khan_sdk_limit_defaults_and_checkpoint_physics():
+    fresh = TrainConfig(robot="khan_mini")
+    resolve_training_observations(fresh)
+    assert fresh.env.sdk_target_limits and fresh.world_model.sdk_target_limits
+
+    resumed = TrainConfig(robot="khan_mini")
+    resolve_training_observations(resumed, checkpoint_config={"env": {}})
+    assert not resumed.env.sdk_target_limits and not resumed.world_model.sdk_target_limits
+    changed = TrainConfig(robot="khan_mini")
+    changed.env.sdk_target_limits = True
+    with pytest.raises(ValueError, match="SDK PD target limits"):
+        resolve_training_observations(changed, checkpoint_config={"env": {}})
+
+
+def test_khan_clip_scoring_defaults_and_checkpoint_compatibility():
+    fresh = TrainConfig(robot="khan_mini")
+    resolve_training_observations(fresh)
+    assert fresh.env.score_last_frame_once
+    for saved in ({}, {"score_last_frame_once": True}):
+        resumed = TrainConfig(robot="khan_mini")
+        resolve_training_observations(resumed, checkpoint_config={"env": saved})
+        assert resumed.env.score_last_frame_once == bool(saved)
+    changed = TrainConfig(robot="khan_mini")
+    changed.env.score_last_frame_once = True
+    with pytest.raises(ValueError, match="clip-end convention"):
+        resolve_training_observations(changed, checkpoint_config={"env": {}})
+
+
+def test_poststep_checkpoint_cannot_resume_in_source_frame_simulator(tmp_path):
+    cfg = TrainConfig(robot="khan_mini", device="cpu")
+    saved = {"robot": "khan_mini", "env": {"reference_timing": "post_step"}}
+    with pytest.raises(ValueError, match="post_step"):
+        resolve_training_observations(cfg, checkpoint_config=saved)
+    trainer = Trainer.__new__(Trainer)
+    trainer.cfg, trainer.device = cfg, "cpu"
+    with pytest.raises(ValueError, match="post_step"):
+        trainer.load(tmp_path / "unused.pt", checkpoint={"config": saved})

@@ -20,7 +20,12 @@ from supermimic.imagination.policy_trainer import PolicyTrainer
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.observation_layout import goal_dimension
 from supermimic.policy.nets import Critic, Policy
-from supermimic.robots.contracts import robot_contract, robot_contract_differences, validate_robot_contract
+from supermimic.robots.contracts import (
+    checkpoint_clip_scoring,
+    robot_contract,
+    robot_contract_differences,
+    validate_robot_contract,
+)
 from supermimic.robots.registry import get_robot_spec
 from supermimic.training.distributed import (
     allreduce_mean,
@@ -250,10 +255,12 @@ class Trainer:
                 actuator_delay_max_ms=cfg.env.actuator_delay_max_ms,
                 delay_reset_first_step_no_delay=cfg.env.delay_reset_first_step_no_delay,
                 wm_delay_history=cfg.env.wm_delay_history,
+                sdk_target_limits=cfg.env.sdk_target_limits,
                 wm_representation=cfg.world_model.state_spec.representation,
                 reset_root_z_offset=cfg.env.reset_root_z_offset,
                 sampling_mode=cfg.env.sampling_mode,
                 reset_sampler=cfg.env.reset_sampler,
+                score_last_frame_once=cfg.env.score_last_frame_once,
                 return_horizon=cfg.env.return_horizon,
                 return_memory=cfg.env.return_memory,
                 replay_capacity=cfg.env.replay_capacity,
@@ -420,8 +427,12 @@ class Trainer:
                 f"anchor_obs={self.cfg.env.anchor_obs}; use matching settings or start a new run"
             )
         saved_env = ck["config"].get("env", {})
+        saved_tail = checkpoint_clip_scoring(saved_env)
         saved_policy = ck["config"].get("policy", {})
         validate_policy_training_semantics(saved_policy, self.cfg.policy)
+        if self.cfg.env.score_last_frame_once is not None and self.cfg.env.score_last_frame_once != saved_tail:
+            raise ValueError("Checkpoint environment semantics differ (clip-end scoring). "
+                             "Start a new run or use matching settings.")
         saved_wm = ck["config"].get("world_model", {})
         saved_representation = checkpoint_wm_representation(ck["config"])
         if self.cfg.world_model.state_spec.representation != saved_representation:
@@ -430,7 +441,7 @@ class Trainer:
         legacy_wm = {"input_normalization": False, "hidden_layer_norm": False,
                      "hidden_activation": "silu", "termination_mode": "learned",
                      "termination_softness": .05, "height_threshold": .25, "tilt_threshold": .8,
-                     "delay_history": False}
+                     "delay_history": False, "sdk_target_limits": False}
         differences = {name: (saved_wm.get(name, default), getattr(self.cfg.world_model, name))
                        for name, default in legacy_wm.items()
                        if saved_wm.get(name, default) != getattr(self.cfg.world_model, name)}
@@ -472,7 +483,7 @@ class Trainer:
         ema = getattr(self.policy_trainer, "ema", None)
         if ema is not None:
             ema.validate_checkpoint(ck)
-        if self.cfg.world_model.input_normalization:
+        if self.cfg.world_model.uses_action_mapping:
             for name in ("action_scale", "action_offset"):
                 actual, expected = ck["wm"].get(name), getattr(self.wm, name)
                 if not isinstance(actual, torch.Tensor) or not torch.equal(actual.to(expected), expected):

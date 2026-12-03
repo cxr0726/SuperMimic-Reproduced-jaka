@@ -13,6 +13,7 @@ from supermimic.observation_layout import (
     resolve_observation_sizes,
 )
 from supermimic.policy.nets import CriticCfg, PolicyCfg
+from supermimic.robots.contracts import checkpoint_clip_scoring
 from supermimic.robots.registry import RobotName, resolve_action_noise_std
 from supermimic.sim_context import (
     CONTROL_SUBSTEPS, PHYSICS_STEP_MS,
@@ -43,8 +44,10 @@ class EnvCfg:
     actuator_delay: bool | None = None  # Khan: episode-held 0–20 ms delay; G1: off
     actuator_delay_max_ms: float = 20.0
     delay_reset_first_step_no_delay: bool | None = None  # Khan: prime the queue with the first command
+    sdk_target_limits: bool | None = None  # Fresh Khan uses SDK PD targets with ankle PR ±2 rad.
     wm_delay_history: bool | None = None  # Khan delayed training defaults to explicit command history.
     reset_root_z_offset: float | None = None  # Actual robot only: Khan .05 m, G1 zero
+    score_last_frame_once: bool | None = None  # Fresh Khan scores each source frame exactly once.
     sampling_mode: str = "return"
     reset_sampler: Literal["legacy", "window_value"] = "window_value"
     return_horizon: int = 20
@@ -152,6 +155,20 @@ def resolve_training_observations(cfg: TrainConfig, *, checkpoint_config: dict |
             f"Checkpoint WM representation {saved!r} differs "
             f"from requested {spec.representation!r}. A different representation requires a fresh WM."
         )
+    saved_limits = (checkpoint_config.get("env", {}).get("sdk_target_limits", False)
+                    if checkpoint_config is not None else None)
+    if cfg.env.sdk_target_limits is None:
+        cfg.env.sdk_target_limits = cfg.robot == "khan_mini" if saved_limits is None else saved_limits
+    if cfg.env.sdk_target_limits and cfg.robot != "khan_mini":
+        raise ValueError("SDK PD target limits require Khan_mini")
+    if saved_limits is not None and cfg.env.sdk_target_limits != saved_limits:
+        raise ValueError("Checkpoint SDK PD target limits differ from requested physics; start a fresh run")
+    cfg.world_model.sdk_target_limits = cfg.env.sdk_target_limits
+    saved_tail = None if checkpoint_config is None else checkpoint_clip_scoring(checkpoint_config.get("env", {}))
+    if cfg.env.score_last_frame_once is None:
+        cfg.env.score_last_frame_once = cfg.robot == "khan_mini" if saved_tail is None else saved_tail
+    if saved_tail is not None and cfg.env.score_last_frame_once != saved_tail:
+        raise ValueError("Changing the checkpoint clip-end convention requires a fresh training run")
     cfg.env.action_noise_std = resolve_action_noise_std(cfg.robot, cfg.env.action_noise_std)
     cfg.env.context_layout = resolve_context_layout(cfg.robot, cfg.env.context_layout)
     cfg.world_model.state_spec.context_layout = cfg.env.context_layout

@@ -404,3 +404,30 @@ def test_khan_anchor_goal_matches_reference_pose_in_robot_base_frame(obs_noise):
             assert residual[:, 3:].std() > 0.01
     finally:
         env.close()
+
+
+@NEEDS_CUDA_DATA
+@pytest.mark.parametrize("single_score,expected", [(False, [False, False, True]), (True, [False, True])])
+def test_last_two_frames_timeout_and_replay_sentinel(single_score, expected):
+    env = make_env(SuperMimicEnvCfgArgs(
+        npz_files=[str(NPZ)], robot="khan_mini", num_envs=1, obs_noise=False,
+        reset_noise=False, domain_randomization=False, action_noise_std=0.,
+        score_last_frame_once=single_score, episode_length_s=10., replay_capacity=16,
+    ), device="cuda:0")
+    try:
+        cmd = env.command_manager.get_term("motion")
+        rec = env.recorder_manager.get_term("replay")
+        last = cmd.library.clip_last.item()
+        cmd.forced_frame[:] = last - 1
+        env.reset()
+        scored = []
+        for timeout in expected:
+            scored.append(cmd.frame.item())
+            _, _, term, tout, _ = env.step(torch.zeros(1, 27, device=env.device))
+            assert not term.item() and tout.item() == timeout
+        assert scored == [last-1] + [last]*(len(expected)-1)
+        assert rec.buffer.frame[0, :len(expected)+1].tolist() == [*scored, last]
+        assert rec.buffer.terminal[0, :len(expected)+1].tolist() == [False]*len(expected) + [True]
+        assert rec.buffer.done[0, :len(expected)+1].count_nonzero() == 0
+    finally:
+        env.close()

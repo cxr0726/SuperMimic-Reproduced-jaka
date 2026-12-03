@@ -67,6 +67,7 @@ class MultiClipMotionCommand(CommandTerm):
             robot_name=cfg.robot_name, root_body_name=cfg.root_body_name,
             joint_names=self.robot.joint_names,
             merge_short_tail_bins=cfg.merge_short_tail_bins,
+            score_last_frame_once=cfg.score_last_frame_once,
             packed_clip_names=cfg.packed_clip_names,
             tail_bin_merge_fraction=cfg.tail_bin_merge_fraction,
         )
@@ -121,15 +122,16 @@ class MultiClipMotionCommand(CommandTerm):
         lib, horizon = self.library, self.cfg.reset_min_remaining_steps
         if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
             raise ValueError("reset_min_remaining_steps must be a positive integer")
-        # clip_last is inclusive: frame + H <= clip_last, so the exclusive
-        # bound is clip_last - H + 1. Retain global bin IDs for diagnostics.
-        self.sample_bin_end = torch.minimum(lib.bin_end, lib.clip_last[lib.bin_clip] - horizon + 1)
+        # H source-frame rewards reach L from L-H+1. Legacy imagined
+        # trajectories additionally require a distinct reference for s_H.
+        end = lib.clip_last + int(self.cfg.score_last_frame_once) - horizon + 1
+        self.sample_bin_end = torch.minimum(lib.bin_end, end[lib.bin_clip])
         self.sampleable_bins = lib.bin_start < self.sample_bin_end
         self.num_sampleable_bins = int(self.sampleable_bins.sum().item())
         if self.num_sampleable_bins == 0:
             raise ValueError(f"Motion library has no reset state with {horizon} subsequent reference steps")
         if horizon > 1:
-            counts = (lib.clip_last - lib.clip_start + 1 - horizon).clamp_min(0)
+            counts = (end - lib.clip_start).clamp_min(0)
             self.sampleable_clip_ids = (counts > 0).nonzero().flatten()
             self.sampleable_frame_cumsum = counts.cumsum(0)
             self.sampleable_frame_offsets = self.sampleable_frame_cumsum - counts
@@ -178,6 +180,8 @@ class MultiClipMotionCommand(CommandTerm):
                 frame_bin_mapping="clip_local_with_merged_tail",
                 bootstrap_next_frame="clip_clamped",
             )
+        if cfg.score_last_frame_once:
+            contract.update(score_last_frame_once=True, reset_boundary="last_action_at_inclusive_last")
         return contract
 
     # ------------------------------------------------------------------ reference (mjlab MotionCommand API)
@@ -400,6 +404,8 @@ class MultiClipMotionCommand(CommandTerm):
                 clips = torch.searchsorted(self.sampleable_frame_cumsum, rank, right=True)
                 return lib.clip_start[clips] + rank - self.sampleable_frame_offsets[clips]
             f = torch.randint(0, lib.num_frames, (n,), device=self.device)
+            if cfg.score_last_frame_once:
+                return f
             return torch.minimum(f, lib.last_frame_of(f) - 1).clamp_min(lib.clip_start[lib.frame_clip[f]])
         assert cfg.sampling_mode == "return"
         if cfg.reset_sampler == "window_value":
@@ -456,6 +462,8 @@ class MultiClipMotionCommand(CommandTerm):
             torch._assert_async(self._valid_reset_frames(selected).all(), self._reset_frame_error())
         self.frame[env_ids] = selected
         self.clip_end[env_ids] = False
+        if self.cfg.score_last_frame_once:
+            self.clip_end[env_ids] = selected == self.library.last_frame_of(selected)
 
         r = self.library.ref(self.frame[env_ids])
         root_pos = r.root_pos_w + self._env.scene.env_origins[env_ids]
@@ -513,10 +521,14 @@ class MultiClipMotionCommand(CommandTerm):
                     advance[env_ids] = True
         self._log_step_rewards(advance)
         self.frame[advance] += 1
-        over = advance & (self.frame > last)
-        if over.any():
-            self.clip_end |= over
-            self.frame = torch.where(over, last, self.frame)
+        # Termination is queried before command advancement on the next
+        # env.step. Arm the timeout on arrival at L, so the action at L
+        # receives its source-frame reward once, before auto-reset.
+        if self.cfg.score_last_frame_once:
+            self.clip_end.copy_(self.frame >= last)
+        else:
+            self.clip_end |= self.frame > last
+        torch.minimum(self.frame, last, out=self.frame)
         self._refresh_ref()
         self.update_relative_body_poses()
 
@@ -530,6 +542,8 @@ class MultiClipMotionCommand(CommandTerm):
         self.last_logged_step[env_ids] = self._env.common_step_counter
         self.frame[env_ids] = frame
         self.clip_end[env_ids] = False
+        if self.cfg.score_last_frame_once:
+            self.clip_end[env_ids] = frame == self.library.last_frame_of(frame)
         r = self.library.ref(frame)
         self._write_reference_state_to_sim(
             env_ids, r.root_pos_w + self._env.scene.env_origins[env_ids], r.root_quat_w, r.root_lin_vel_w, r.root_ang_vel_w, r.joint_pos, r.joint_vel
@@ -538,11 +552,13 @@ class MultiClipMotionCommand(CommandTerm):
     def _valid_reset_frames(self, frame: torch.Tensor) -> torch.Tensor:
         lib = self.library
         last = lib.last_frame_of(frame.clamp(0, lib.num_frames - 1))
-        return (frame >= 0) & (frame < lib.num_frames) & (frame + self.cfg.reset_min_remaining_steps <= last)
+        remaining = last - frame + int(self.cfg.score_last_frame_once)
+        return (frame >= 0) & (frame < lib.num_frames) & (remaining >= self.cfg.reset_min_remaining_steps)
 
     def _reset_frame_error(self) -> str:
+        steps = "scored reference frames" if self.cfg.score_last_frame_once else "subsequent reference steps"
         return ("Reset frame must be inside its clip with at least "
-                f"{self.cfg.reset_min_remaining_steps} subsequent reference steps; "
+                f"{self.cfg.reset_min_remaining_steps} {steps}; "
                 "set reset_min_remaining_steps=1 explicitly for unrestricted evaluation starts")
 
     # ------------------------------------------------------------------ debug visualization (viewer only)
@@ -590,6 +606,7 @@ class MultiClipMotionCommandCfg(CommandTermCfg):
     robot_name: str = "g1"
     future_frames: int = 10
     bin_frames: int = 50
+    score_last_frame_once: bool = False
     merge_short_tail_bins: bool = False
     tail_bin_merge_fraction: float = 0.5
     reset_min_remaining_steps: int = 1

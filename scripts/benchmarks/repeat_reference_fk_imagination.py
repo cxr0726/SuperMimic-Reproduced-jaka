@@ -153,7 +153,7 @@ def main():
                               ankle_action_second_diff_weight=cfg.env.ankle_action_second_diff_weight,
                           ))
     mapping = ({name: checkpoint["wm"][name] for name in ("action_scale", "action_offset")}
-               if cfg.world_model.input_normalization else {})
+               if cfg.world_model.uses_action_mapping else {})
     wm = WorldModel(cfg.world_model, heads, device, **mapping)
     critic = Critic(cfg.critic, pcfg=cfg.policy, xi_dim=wm.spec.xi_dim).to(device)
     for name, network in (("wm", wm), ("critic", critic)):
@@ -163,11 +163,11 @@ def main():
     critic.requires_grad_(False)
     lib = MotionLibrary([args.library], spec.tracked_bodies, q0, device=device,
                         compact=True, robot_name=cfg.robot, root_body_name=spec.root_body,
-                        reference_fk_compile=True)
+                        reference_fk_compile=True, score_last_frame_once=cfg.env.score_last_frame_once)
     compiled_fn, eager_fn = lib._reference_bodies_fn, lib._compact_bodies
     trainer = PolicyTrainer(wm, policy, critic, lib, cfg.policy_trainer)
     n, horizon, history = cfg.policy_trainer.batch_size, cfg.policy_trainer.horizon, cfg.policy.history
-    valid = (lib.clip_len - horizon - history + 1).clamp_min(0)
+    valid = (lib.rollout_end - lib.clip_start - horizon - history + 2).clamp_min(0)
     if not bool(valid.sum()):
         raise ValueError("No clip provides the requested history and horizon")
     clips = torch.multinomial(valid.float(), n, replacement=True)

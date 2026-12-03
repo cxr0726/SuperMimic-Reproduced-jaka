@@ -201,3 +201,32 @@ def test_imagined_second_difference_advances_replay_history_and_backpropagates(a
     ]))
     rollout.rewards[-1, 0].backward()
     torch.testing.assert_close(commands.grad, torch.tensor([-8., 16., -8.]))
+
+
+def test_source_frame_tail_consumes_last_reward_before_masking_actor_and_gae():
+    from supermimic.imagination.objective import gae_targets, policy_objective
+    library = _tiny_library()
+    library.score_last_frame_once = True
+    library._ref[:, 2] = torch.arange(4, dtype=torch.float32)
+    policy = SimpleNamespace(cfg=SimpleNamespace())
+    heads = SimpleNamespace(anchor_index=0, root_error_features=lambda s, ref: torch.zeros(len(s), 4))
+
+    def transition(s, a, prev, xi, ref):
+        reward = ref.root_pos_w[:, 2]
+        obs = analytic_observation(s, a, xi, library.default_joint_pos)
+        return s, reward, reward[None], torch.full_like(reward, -100), obs, s[:, :7]
+
+    transition.term_names = ("frame_reward",)
+    for start, expected, v_end in ((2, [2, 3], 0.), (1, [1, 2], 10.)):
+        ro = imagine(SimpleNamespace(heads=heads), policy, library, _start(start),
+                     horizon=2, obs_noise=False, step_fn=transition,
+                     policy_forward_fn=lambda obs, goal: torch.zeros(len(obs), 1))
+        assert ro.frames[:, 0].tolist() == [start, start + 1, 3]
+        assert ro.rewards[:, 0].tolist() == expected
+        values = torch.full((3, 1), 10.)
+        target = gae_targets(ro.rewards, ro.dhat[1:], values, gamma=.9, lam=1.)
+        torch.testing.assert_close(target[-1], torch.tensor([expected[1] + .9 * v_end]))
+        torch.testing.assert_close(policy_objective(ro, values[-1], .9),
+                                   torch.tensor(expected[0] + .9*expected[1] + .81*v_end))
+    with pytest.raises(ValueError, match="full reference horizon"):
+        imagine(None, None, library, _start(3), horizon=2)

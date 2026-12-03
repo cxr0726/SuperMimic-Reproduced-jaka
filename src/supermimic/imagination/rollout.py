@@ -120,9 +120,11 @@ def imagine(
     n = start.state.shape[0]
     if horizon < 1:
         raise ValueError("imagination horizon must be positive")
-    if validate_horizon:
+    single_score = getattr(lib, "score_last_frame_once", False)
+    if validate_horizon or single_score:
         last = lib.last_frame_of(start.frame)
-        if bool((start.frame + horizon > last).any()):
+    if validate_horizon:
+        if bool((start.frame + horizon > last + int(single_score)).any()):
             raise ValueError("an imagined start must have a full reference horizon within its clip")
     q0 = lib.default_joint_pos
     layout = getattr(policy.cfg, "observation_layout", "supermimic")
@@ -218,6 +220,11 @@ def imagine(
     # Starts have H real reference transitions. Future goal windows retain
     # their independent last-frame padding, including at the bootstrap state.
     frames_all = frame[None, :] + torch.arange(horizon + 1, device=device)[:, None]  # (H+1, n)
+    if single_score:
+        # Only the state *after* consuming L can have a nominal index L+1.
+        # Its padded goal stays inside the clip and its continuation is zero.
+        ends_at_clip = frames_all[-1] > last
+        frames_all = torch.minimum(frames_all, last)
     ref_all = reference_at(lib, frames_all.reshape(-1))
     latents = None
     if batch_encoder:
@@ -330,6 +337,9 @@ def imagine(
             # Preserve the six-output custom-step/G1 interface and FK fallback.
             s_next, r, term_vec, logits, obs_clean, anchor_pose = step_result
         d = torch.sigmoid(logits)
+        if single_score and t == horizon - 1:
+            # Both the actor (survival) and critic (GAE) keep the final reward.
+            d = torch.where(ends_at_clip, 1.0, d)
         c = c * (1.0 - d)
         term_sum += term_vec.detach().mean(-1)
 

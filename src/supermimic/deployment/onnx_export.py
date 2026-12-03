@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
+from supermimic.robots.khan_target_limits import sdk_target_bounds
 from supermimic.policy.nets import Policy
 from supermimic.robots.contracts import robot_contract
 from supermimic.robots.khan_mini import load_profile
@@ -54,7 +55,8 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def deployment_schema(input_layout: InputLayout, policy_config: dict | None = None) -> dict:
+def deployment_schema(input_layout: InputLayout, policy_config: dict | None = None,
+                      *, target_limits: dict | None = None) -> dict:
     """Half-open offsets refer to flat tensors, never frame-major histories."""
     policy_config = policy_config or {}
     action_mode = policy_config.get("action_mode", "default")
@@ -119,7 +121,9 @@ def deployment_schema(input_layout: InputLayout, policy_config: dict | None = No
         "actor_stateful": False, "reference_motion_embedded": False,
         "action": {"meaning": "raw normalized joint-position action", "clip": None,
                    "tanh": False, "smoothing": False, "execution_noise": False,
-                   "pd_target": "default_joint_pos + action_scale * actions",
+                   "pd_target": ("clip(default_joint_pos + action_scale * actions, lower, upper)"
+                                 if target_limits else "default_joint_pos + action_scale * actions"),
+                   **({"caller_pd_target_limits": target_limits} if target_limits else {}),
                    "last_action": "previous raw actions, not PD target or scaled action",
                    "parameterization": action_mode,
                    "reference_residual_beta": policy_config.get("reference_residual_beta", 1.0) if residual else 0.0,
@@ -172,7 +176,9 @@ def _metadata(ckpt: Path, cfg: dict, input_layout: InputLayout) -> dict[str, str
         "anchor_body_name": profile["anchor_body"], "root_body_name": profile["root_body"],
         "com_body_name": profile["com_body"], "body_names": ",".join(profile["tracked_bodies"]),
         "observation_layout": "isaac_khan", "input_layout": input_layout,
-        "onnx_deployment_schema": json.dumps(deployment_schema(input_layout, cfg["policy"]), sort_keys=True),
+        "onnx_deployment_schema": json.dumps(deployment_schema(
+            input_layout, cfg["policy"], target_limits=contract["simulation_schema"].get("pd_target_limits")
+        ), sort_keys=True),
         "robot_contract": json.dumps(contract, sort_keys=True),
         "policy_config": json.dumps(cfg["policy"], sort_keys=True),
         "running_normalization": str(bool(cfg["policy"].get("running_normalization", False))).lower(),
@@ -234,6 +240,7 @@ def _validate(path: Path, policy: Policy, layout: InputLayout, samples: int,
     names = profile["joint_names"]
     q0 = torch.tensor([profile["default_joint_pos"][n] for n in names], dtype=torch.float32)
     scale = np.array([profile["action_scale"][n] for n in names], dtype=np.float32)
+    limits = sdk_target_bounds(names) if policy.checkpoint_sdk_target_limits else None
     groups = [
         ("zero", torch.zeros(1, 465), torch.zeros(1, 155)),
         ("random_batch1", torch.randn(samples, 465, generator=rng),
@@ -265,6 +272,9 @@ def _validate(path: Path, policy: Policy, layout: InputLayout, samples: int,
             np.testing.assert_allclose(actual, expected, atol=1e-4, rtol=1e-4)
             expected_target = q0.numpy() + scale * expected
             actual_target = q0.numpy() + scale * actual
+            if limits is not None:
+                expected_target = np.clip(expected_target, *limits)
+                actual_target = np.clip(actual_target, *limits)
             np.testing.assert_allclose(actual_target, expected_target, atol=1e-4, rtol=1e-4)
             errors.append(float(np.max(np.abs(actual-expected))))
             target_errors.append(float(np.max(np.abs(actual_target-expected_target))))
@@ -351,7 +361,7 @@ def export_policy(ckpt: Path, out: Path, input_layout: InputLayout = "packed",
             "policy_ema_updates": policy.checkpoint_policy_ema_updates,
             "policy_ema_decay": policy.checkpoint_policy_ema_decay,
             "input_layout": input_layout, "opset": 17, "dtype": "float32",
-            "metadata": metadata, "schema": deployment_schema(input_layout, cfg["policy"]),
+            "metadata": metadata, "schema": json.loads(metadata["onnx_deployment_schema"]),
             "validation": validation,
             "versions": {"torch": torch.__version__, "onnx": onnx.__version__,
                          "onnxruntime": onnxruntime.__version__},

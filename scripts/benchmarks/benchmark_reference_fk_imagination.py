@@ -30,7 +30,7 @@ from supermimic.imagination.policy_trainer import PolicyTrainer, PolicyTrainerCf
 from supermimic.imagination.rollout import imagine
 from supermimic.kinematics.g1_fk import G1Kinematics
 from supermimic.policy.nets import Critic, CriticCfg, PolicyCfg
-from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.robots.contracts import checkpoint_clip_scoring, checkpoint_context_layout, checkpoint_foot_tracking
 from supermimic.robots.registry import get_robot_spec
 from supermimic.world_model.heads import AnalyticHeads
 from supermimic.world_model.state_spec import from_mujoco_state
@@ -76,6 +76,8 @@ def restore_config(obj, saved):
         obj.world_model.state_spec.representation = checkpoint_wm_representation(saved)
         obj.env.context_layout = checkpoint_context_layout(saved)
         obj.env.foot_tracking = checkpoint_foot_tracking(saved)
+        obj.env.sdk_target_limits = saved["env"].get("sdk_target_limits", False)
+        obj.env.score_last_frame_once = checkpoint_clip_scoring(saved["env"])
         obj.env.action_noise_std = saved.get("env", {}).get("action_noise_std", 0.1)
         obj.env.ankle_encoder_bias_half_range = saved.get("env", {}).get("ankle_encoder_bias_half_range", 0.01)
         obj.env.foot_mass_shared = saved.get("env", {}).get("foot_mass_shared", False)
@@ -182,7 +184,7 @@ def main():
                               ankle_action_second_diff_weight=cfg.env.ankle_action_second_diff_weight,
                           ))
     mapping = ({name: checkpoint["wm"][name] for name in ("action_scale", "action_offset")}
-               if cfg.world_model.input_normalization else {})
+               if cfg.world_model.uses_action_mapping else {})
     wm = WorldModel(cfg.world_model, heads, device, **mapping)
     critic = Critic(cfg.critic, pcfg=cfg.policy, xi_dim=wm.spec.xi_dim).to(device)
     for name, network in (("wm", wm), ("critic", critic)):
@@ -192,11 +194,11 @@ def main():
     critic.requires_grad_(False)
     lib = MotionLibrary([args.library], spec.tracked_bodies, q0, device=device,
                         compact=True, robot_name=cfg.robot, root_body_name=spec.root_body,
-                        reference_fk_compile=True)
+                        reference_fk_compile=True, score_last_frame_once=cfg.env.score_last_frame_once)
     compiled_fn, eager_fn = lib._reference_bodies_fn, lib._compact_bodies
     trainer = PolicyTrainer(wm, policy, critic, lib, cfg.policy_trainer)
     n, horizon, history = cfg.policy_trainer.batch_size, cfg.policy_trainer.horizon, cfg.policy.history
-    valid = (lib.clip_len - horizon - history + 1).clamp_min(0)
+    valid = (lib.rollout_end - lib.clip_start - horizon - history + 2).clamp_min(0)
     clips = torch.multinomial(valid.float(), n, replacement=True)
     frame = lib.clip_start[clips] + history - 1 + (torch.rand(n, device=device) * valid[clips]).long()
     history_frames = frame[None] + torch.arange(1 - history, 1, device=device)[:, None]

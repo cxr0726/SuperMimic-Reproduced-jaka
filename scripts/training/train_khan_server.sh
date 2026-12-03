@@ -62,7 +62,8 @@ No dataset is downloaded. This branch uses window-value sampling every 20
 physical steps (memory 256), WM input running normalization + LayerNorm/GELU,
 analytic soft termination, actor obs/goal running normalization, actor/critic
 LayerNorm/GELU hidden blocks and critic upper bounds (11.2 by default). Bootstrap successors
-stay within their source clip; physical end timing is unchanged. Use a fresh run.
+stay within their source clip. Fresh runs score each source frame once and clamp
+absolute PD targets to the SDK limits with four ankle PR targets in [-2,2] rad.
 
 Options:
   --num-envs N                Parallel robot environments (default: 4096)
@@ -256,6 +257,7 @@ if [[ "$ACTION_MODE" == default ]]; then
 else
     printf '[INFO] Actions: reference_residual; PD target=raw clean q_ref(t+1) + 0.5*decoder_output; beta 1\n'
 fi
+printf '%s\n' '[INFO] Fresh Khan runs clamp the PD target to SDK bounds (ankle PR ±2 rad) and score the final source frame once.'
 printf '[INFO] Encoder goal noise: z +/- %s m, q +/- %s rad; then running normalization; critic/reward stay clean\n' "$GOAL_NOISE_Z" "$GOAL_NOISE_JOINT_POS"
 printf '[INFO] Physical collection execution noise: 0 on all 27 joints\n'
 printf '[INFO] Four-ankle action second-difference weight: %s (scored from step 3)\n' "$ANKLE_ACTION_SECOND_DIFF_WEIGHT"

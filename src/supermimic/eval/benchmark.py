@@ -24,7 +24,12 @@ from supermimic.observation_layout import (
     resolve_observation_sizes,
 )
 from supermimic.policy.nets import Policy, PolicyCfg
-from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking, validate_robot_contract
+from supermimic.robots.contracts import (
+    checkpoint_clip_scoring,
+    checkpoint_context_layout,
+    checkpoint_foot_tracking,
+    validate_robot_contract,
+)
 from supermimic.robots.registry import RobotName, get_robot_spec
 from supermimic.sim_context import ContextKind
 
@@ -157,7 +162,9 @@ def load_policy_from_checkpoint(path: str | Path, device: str, *,
     policy.checkpoint_policy_ema_updates = ck.get("policy_ema_updates") if use_ema else None
     policy.checkpoint_policy_ema_decay = ck.get("policy_ema_decay") if use_ema else None
     policy.checkpoint_context_layout = cfg["env"]["context_layout"]
+    policy.checkpoint_env = cfg["env"]
     policy.checkpoint_foot_tracking = checkpoint_foot_tracking(cfg)
+    policy.checkpoint_sdk_target_limits = cfg["env"].get("sdk_target_limits", False)
     policy.eval()
     return policy, cfg
 
@@ -167,6 +174,7 @@ def run_benchmark(policy: Policy, npz_files: list[str], device: str = "cuda:0", 
     robot_spec = get_robot_spec(robot)
     if policy.cfg.num_joints != robot_spec.num_joints:
         raise ValueError(f"Policy joint count differs from benchmark robot {robot}")
+    score_last_frame_once = checkpoint_clip_scoring(getattr(policy, "checkpoint_env", {}))
     num_envs, compact = benchmark_source(npz_files, num_envs)
     layout = observation_layout or policy.cfg.observation_layout
     if layout != policy.cfg.observation_layout:
@@ -183,7 +191,9 @@ def run_benchmark(policy: Policy, npz_files: list[str], device: str = "cuda:0", 
         history_length=policy.cfg.history if history_length is None else history_length,
         observation_layout=layout,
         context_layout=context_layout or getattr(policy, "checkpoint_context_layout", None),
+        sdk_target_limits=getattr(policy, "checkpoint_sdk_target_limits", False),
         foot_tracking=getattr(policy, "checkpoint_foot_tracking", False) if foot_tracking is None else foot_tracking,
+        score_last_frame_once=score_last_frame_once,
         episode_length_s=1.0e5,  # clip end decides
         action_noise_std=0.0,
         obs_noise=False,
@@ -233,6 +243,8 @@ def run_benchmark(policy: Policy, npz_files: list[str], device: str = "cuda:0", 
                     ci = int(current[e])
                     if ci < n_clips and ci not in results:
                         st = int(steps[e])
+                        if args.score_last_frame_once and not bool(term[e]) and st != lib.clips[ci].length:
+                            raise RuntimeError(f"Expected one reward per frame for {lib.clips[ci].name}, got {st}")
                         results[ci] = ClipResult(
                             name=lib.clips[ci].name,
                             frames=lib.clips[ci].length,

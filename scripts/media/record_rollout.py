@@ -20,7 +20,7 @@ from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.envs.state_io import StateIO
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
-from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.robots.contracts import checkpoint_clip_scoring, checkpoint_context_layout, checkpoint_foot_tracking
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -36,11 +36,13 @@ def main(ckpt: Path, clips: list[str], npz_dir: Path | None = None, out: Path = 
     assert not missing, f"clips not found in {npz_dir}: {sorted(missing)}"
     n = len(files)
     args = SuperMimicEnvCfgArgs(
+        score_last_frame_once=checkpoint_clip_scoring(cfg["env"]),
         npz_files=files, num_envs=n, future_frames=cfg["env"]["future_frames"], episode_length_s=1.0e5,
         robot=robot_spec.name, history_length=policy.cfg.history,
         observation_layout=policy.cfg.observation_layout,
         context_layout=checkpoint_context_layout(cfg),
         foot_tracking=checkpoint_foot_tracking(cfg),
+        sdk_target_limits=cfg["env"].get("sdk_target_limits", False),
         action_noise_std=0.0, obs_noise=False, reset_noise=False, domain_randomization=False, sampling_mode="start",
         actuator_delay=False, reset_root_z_offset=cfg["env"].get("reset_root_z_offset"),
         record_transitions=False, seed=0, anchor_obs=cfg["env"].get("anchor_obs", False),

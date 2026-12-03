@@ -403,6 +403,20 @@ def test_uniform_horizon_sampler_reaches_every_admissible_frame(monkeypatch):
     torch.testing.assert_close(frames, expected)
 
 
+def test_single_score_allows_a_complete_horizon_ending_on_the_final_reward(monkeypatch):
+    cmd = _horizon_command()
+    cmd.cfg.score_last_frame_once = True
+    cmd._configure_reset_sampling()
+    cmd.cfg.sampling_mode = "uniform"
+    monkeypatch.setattr(torch, "randint", lambda low, high, size, device: torch.arange(high))
+    frames = cmd._sample_frames(cmd.num_sampleable_frames)
+    all_frames = torch.arange(cmd.library.num_frames)
+    expected = all_frames[all_frames + 31 <= cmd.library.last_frame_of(all_frames)]
+    torch.testing.assert_close(frames, expected)
+    last = cmd.library.clip_last[2]  # exactly 32 frames
+    assert cmd._valid_reset_frames(torch.stack((last - 31, last - 30))).tolist() == [True, False]
+
+
 def test_horizon_reset_allows_exact_boundary_and_rejects_overrides_past_it():
     cmd = _horizon_command()
     valid = cmd.library.clip_last[3] - 32

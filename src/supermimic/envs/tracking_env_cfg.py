@@ -47,6 +47,7 @@ from supermimic.observation_layout import (
     resolve_observation_layout,
     resolve_observation_sizes,
 )
+from supermimic.robots.khan_target_limits import sdk_target_bounds
 from supermimic.robots.registry import (
     G1_TRACKED_BODIES,
     RobotName,
@@ -110,6 +111,7 @@ class SuperMimicEnvCfgArgs:
     root_tilt_threshold: float = 0.8
     joint_limit_weight: float = -2.0
     bin_frames: int = 50
+    score_last_frame_once: bool = False
     merge_short_tail_bins: bool = False
     tail_bin_merge_fraction: float = 0.5
     reset_min_remaining_steps: int = 1
@@ -128,6 +130,7 @@ class SuperMimicEnvCfgArgs:
     ankle_encoder_bias_half_range: float = 0.01  # Legacy/direct API default; training passes its saved range.
     foot_mass_shared: bool | None = None  # Use the current recipe for the selected context unless specified.
     wm_representation: WMRepresentation = "partymimic"
+    sdk_target_limits: bool = False
 
 
 def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
@@ -240,12 +243,19 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
         }
 
     # ---------------------------------------------------------------- actions
+    target_clip = None
+    if a.sdk_target_limits:
+        if a.robot != "khan_mini":
+            raise ValueError("SDK target limits are only defined for Khan Mini")
+        lower, upper = sdk_target_bounds(robot_spec.joint_names)
+        target_clip = dict(zip(robot_spec.joint_names, zip(lower, upper), strict=True))
     actions = {
         "joint_pos": NoisyJointPositionActionCfg(
             entity_name="robot",
             actuator_names=(".*",),
             scale=robot_spec.action_scale,
             use_default_offset=True,
+            clip=target_clip,
             noise_std=resolve_action_noise_std(a.robot, a.action_noise_std),
             noise_excluded_joint_names=robot_spec.neck_joint_names if a.disable_neck_action_noise else (),
             delay_reset_first_step_no_delay=a.delay_reset_first_step_no_delay,
@@ -271,6 +281,7 @@ def make_env_cfg(a: SuperMimicEnvCfgArgs) -> ManagerBasedRlEnvCfg:
             future_frames=a.future_frames,
             bin_frames=a.bin_frames,
             merge_short_tail_bins=a.merge_short_tail_bins,
+            score_last_frame_once=a.score_last_frame_once,
             tail_bin_merge_fraction=a.tail_bin_merge_fraction,
             reset_min_remaining_steps=a.reset_min_remaining_steps,
             pose_range=pose_range if a.reset_noise else {},

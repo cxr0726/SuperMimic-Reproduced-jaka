@@ -209,6 +209,7 @@ class MotionLibrary:
         joint_names: tuple[str, ...] | list[str] | None = None,
         reference_fk_compile: bool = False,
         merge_short_tail_bins: bool = False,
+        score_last_frame_once: bool = False,
         packed_clip_names: tuple[str, ...] | list[str] | None = None,
         tail_bin_merge_fraction: float = 0.5,
     ):
@@ -339,6 +340,11 @@ class MotionLibrary:
         self.clip_start = torch.tensor([c.start for c in clips], device=self.device, dtype=torch.long)
         self.clip_len = torch.tensor([c.length for c in clips], device=self.device, dtype=torch.long)
         self.clip_last = self.clip_start + self.clip_len - 1
+        self.score_last_frame_once = score_last_frame_once
+        # Replay compares source + H with this bound. In single-score mode the
+        # last frame itself supplies an action/reward. The endpoint L+1 is a
+        # logical boundary only and must never index this concatenated library.
+        self.rollout_end = self.clip_last + 1 if score_last_frame_once else self.clip_last
         self.frame_clip = torch.repeat_interleave(torch.arange(self.num_clips, device=self.device), self.clip_len)
         # Bins of `bin_frames` frames inside each clip (plan D14), numbered globally.
         # Tiny final bins otherwise get the same uniform-bin probability as a

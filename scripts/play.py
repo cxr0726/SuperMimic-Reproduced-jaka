@@ -23,7 +23,7 @@ from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
 from supermimic.envs import SuperMimicEnvCfgArgs, make_env
 from supermimic.envs.mdp.motion_library import discover_npz
 from supermimic.eval.benchmark import PolicyWeights, load_policy_from_checkpoint
-from supermimic.robots.contracts import checkpoint_context_layout, checkpoint_foot_tracking
+from supermimic.robots.contracts import checkpoint_clip_scoring, checkpoint_context_layout, checkpoint_foot_tracking
 from supermimic.robots.registry import get_robot_spec
 
 
@@ -55,6 +55,7 @@ def main(
     npz_dir = npz_dir or robot.default_npz_dir
     files = [str(f) for f in discover_npz(npz_dir, names=clips)]
     args = SuperMimicEnvCfgArgs(
+        score_last_frame_once=checkpoint_clip_scoring(cfg["env"]),
         npz_files=files,
         robot=robot.name,
         num_envs=num_envs,
@@ -63,6 +64,7 @@ def main(
         observation_layout=policy.cfg.observation_layout,
         context_layout=checkpoint_context_layout(cfg),
         foot_tracking=checkpoint_foot_tracking(cfg),
+        sdk_target_limits=cfg["env"].get("sdk_target_limits", False),
         episode_length_s=1.0e5,
         action_noise_std=0.0,
         obs_noise=False,

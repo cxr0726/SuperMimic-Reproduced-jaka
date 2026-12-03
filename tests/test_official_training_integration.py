@@ -249,6 +249,7 @@ class _TailPhysics(_Physics):
 
     def __init__(self, trainer):
         super().__init__(trainer)
+        self.cmd.cfg.score_last_frame_once = False
         self.cmd.frame = torch.tensor([99, 98, 99])
         self.cmd.clip_end = torch.zeros(3, dtype=torch.bool)
         self.cmd.library = SimpleNamespace(

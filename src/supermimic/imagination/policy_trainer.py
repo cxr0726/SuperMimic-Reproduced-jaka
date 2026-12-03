@@ -262,7 +262,7 @@ class PolicyTrainer:
         self._active_buffer = buffer
         self._captured_update.check_configuration()
         self._prepared_starts = (buffer.prepare_starts(
-            self.cfg.history, horizon=self.cfg.horizon, clip_last=self.lib.clip_last,
+            self.cfg.history, horizon=self.cfg.horizon, clip_last=getattr(self.lib, "rollout_end", self.lib.clip_last),
         ) if hasattr(buffer, "prepare_starts") else None)
         if self._capture_enabled and self._prepared_starts is None:
             raise TypeError("Captured policy updates require prepared GPU replay sampling")
@@ -279,7 +279,7 @@ class PolicyTrainer:
         sampling = {"prepared": self._prepared_starts} if self._prepared_starts is not None else {}
         start = buffer.sample_starts(
             cfg.batch_size, cfg.history, horizon=cfg.horizon,
-            clip_last=self.lib.clip_last,
+            clip_last=getattr(self.lib, "rollout_end", self.lib.clip_last),
             **sampling,
         )
         xi_norm = self.wm.spec.normalize_xi(start.xi)

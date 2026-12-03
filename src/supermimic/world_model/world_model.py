@@ -12,11 +12,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from supermimic.normalization import RunningNormalizer
+from supermimic.robots.khan_target_limits import sdk_target_bounds
+from supermimic.robots.registry import get_robot_spec
 from supermimic.sim_context import CONTROL_SUBSTEPS, PHYSICS_STEP_MS
 from supermimic.world_model.dynamics import MLP, DynamicsMLP
 from supermimic.world_model.heads import AnalyticHeads, ReferenceFrame
 from supermimic.world_model.state_spec import StateSpec, StateSpecCfg
-
 
 LEGACY_WM_HIDDEN = (2048, 2048, 2048)
 
@@ -36,6 +37,11 @@ class WorldModelCfg:
     termination_mode: Literal["learned", "analytic"] = "learned"
     termination_softness: float = 0.05
     delay_history: bool = False  # Derived from the training environment for Khan.
+    sdk_target_limits: bool = False  # Older models consumed unbounded commands.
+
+    @property
+    def uses_action_mapping(self) -> bool:
+        return self.input_normalization or self.sdk_target_limits
 
 
 class TerminationHead(nn.Module):
@@ -78,9 +84,9 @@ class WorldModel(nn.Module):
                                     activation=cfg.hidden_activation)
         self.term_head = (TerminationHead(cfg.term_hidden, cfg.height_threshold, cfg.tilt_threshold)
                           if cfg.termination_mode == "learned" else None)
-        if cfg.input_normalization:
+        if cfg.uses_action_mapping:
             if action_scale is None:
-                raise ValueError("WM input normalization requires the simulator's action_scale")
+                raise ValueError("WM PD target features require the simulator's action_scale")
             action_scale = torch.as_tensor(action_scale, dtype=torch.float32, device=device)
             action_offset = torch.as_tensor(
                 heads.default_joint_pos if action_offset is None else action_offset,
@@ -91,6 +97,16 @@ class WorldModel(nn.Module):
                 raise ValueError("WM action affine mapping must be finite")
             self.register_buffer("action_scale", action_scale.clone())
             self.register_buffer("action_offset", action_offset.clone())
+        if cfg.sdk_target_limits:
+            joint_names = get_robot_spec("khan_mini").joint_names
+            if len(joint_names) != self.spec.num_joints:
+                raise ValueError("SDK target limits require the Khan joint layout")
+            if (self.action_scale == 0).any():
+                raise ValueError("SDK target limits require nonzero simulator action scales")
+            lower, upper = sdk_target_bounds(joint_names)
+            self.register_buffer("target_lower", action_scale.new_tensor(lower), persistent=False)
+            self.register_buffer("target_upper", action_scale.new_tensor(upper), persistent=False)
+        if cfg.input_normalization:
             self.state_normalizer = RunningNormalizer(self.spec.feat_dim)
             self.action_normalizer = RunningNormalizer(self.spec.num_joints)
         # Heads own no parameters. Share the FK and limits, but bind each WM
@@ -108,13 +124,12 @@ class WorldModel(nn.Module):
         if self.cfg.input_normalization:
             # Empirical moments operate on physical values in the WM feature frames.
             feat = self.state_normalizer(feat * self.spec.in_scale)
-            action = self.action_normalizer(self.proc_action(action))
+        action = self._action_features(action)
         index = self.delay_xi_index
         if index is not None:
             if prev_exec is None or first_step is None:
                 raise ValueError("Delayed WM steps require the previous executed command and reset flag")
-            if self.cfg.input_normalization:
-                prev_exec = self.action_normalizer(self.proc_action(prev_exec))
+            prev_exec = self._action_features(prev_exec)
             lag = xi[..., index:index + 1]
             lag = torch.where(first_step.unsqueeze(-1), 0.0, lag)
             first = torch.where(lag > 0, prev_exec, action)
@@ -128,8 +143,19 @@ class WorldModel(nn.Module):
         return self.spec.integrate(s, delta)
 
     def proc_action(self, action: torch.Tensor) -> torch.Tensor:
-        """Actual affine PD target, before encoder bias/optional actuator delay."""
-        return action * self.action_scale + self.action_offset
+        """Requested PD angle in radians, before encoder bias/actuator delay."""
+        target = action * self.action_scale + self.action_offset
+        if self.cfg.sdk_target_limits:
+            target = torch.clamp(target, self.target_lower, self.target_upper)
+        return target
+
+    def _action_features(self, action: torch.Tensor) -> torch.Tensor:
+        if self.cfg.input_normalization:
+            return self.action_normalizer(self.proc_action(action))
+        if self.cfg.sdk_target_limits:
+            # The non-normalized WM takes actor units; map the bounded angle back.
+            return (self.proc_action(action) - self.action_offset) / self.action_scale
+        return action
 
     @torch.no_grad()
     def update_normalization(self, states: torch.Tensor, actions: torch.Tensor) -> None:
