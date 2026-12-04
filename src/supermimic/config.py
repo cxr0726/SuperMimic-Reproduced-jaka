@@ -44,7 +44,7 @@ class EnvCfg:
     actuator_delay: bool | None = None  # Khan: episode-held 0–20 ms delay; G1: off
     actuator_delay_max_ms: float = 20.0
     delay_reset_first_step_no_delay: bool | None = None  # Khan: prime the queue with the first command
-    sdk_target_limits: bool | None = None  # Fresh Khan uses SDK PD targets with ankle PR ±2 rad.
+    sdk_target_limits: bool | None = None  # Off for fresh runs. Resume inherits the checkpoint.
     wm_delay_history: bool | None = None  # Khan delayed training defaults to explicit command history.
     reset_root_z_offset: float | None = None  # Actual robot only: Khan .05 m, G1 zero
     score_last_frame_once: bool | None = None  # Fresh Khan scores each source frame exactly once.
@@ -158,7 +158,7 @@ def resolve_training_observations(cfg: TrainConfig, *, checkpoint_config: dict |
     saved_limits = (checkpoint_config.get("env", {}).get("sdk_target_limits", False)
                     if checkpoint_config is not None else None)
     if cfg.env.sdk_target_limits is None:
-        cfg.env.sdk_target_limits = cfg.robot == "khan_mini" if saved_limits is None else saved_limits
+        cfg.env.sdk_target_limits = False if saved_limits is None else saved_limits
     if cfg.env.sdk_target_limits and cfg.robot != "khan_mini":
         raise ValueError("SDK PD target limits require Khan_mini")
     if saved_limits is not None and cfg.env.sdk_target_limits != saved_limits:

@@ -249,15 +249,21 @@ def test_checkpoint_rejects_robot_mismatch_before_loading_parameters(tmp_path, r
 def test_khan_sdk_limit_defaults_and_checkpoint_physics():
     fresh = TrainConfig(robot="khan_mini")
     resolve_training_observations(fresh)
-    assert fresh.env.sdk_target_limits and fresh.world_model.sdk_target_limits
+    assert fresh.env.sdk_target_limits is False and fresh.world_model.sdk_target_limits is False
+    assert fresh.env.score_last_frame_once
 
+
+@pytest.mark.parametrize("saved,enabled", [
+    ({}, False), ({"sdk_target_limits": False}, False), ({"sdk_target_limits": True}, True),
+])
+def test_khan_resume_inherits_sdk_target_limits(saved, enabled):
     resumed = TrainConfig(robot="khan_mini")
-    resolve_training_observations(resumed, checkpoint_config={"env": {}})
-    assert not resumed.env.sdk_target_limits and not resumed.world_model.sdk_target_limits
+    resolve_training_observations(resumed, checkpoint_config={"env": saved})
+    assert resumed.env.sdk_target_limits is enabled and resumed.world_model.sdk_target_limits is enabled
     changed = TrainConfig(robot="khan_mini")
-    changed.env.sdk_target_limits = True
+    changed.env.sdk_target_limits = not enabled
     with pytest.raises(ValueError, match="SDK PD target limits"):
-        resolve_training_observations(changed, checkpoint_config={"env": {}})
+        resolve_training_observations(changed, checkpoint_config={"env": saved})
 
 
 def test_khan_clip_scoring_defaults_and_checkpoint_compatibility():

@@ -2,7 +2,7 @@
 
 An independent reproduction of **SuperMimic: Scaling Humanoid Whole-Body Control with One Differentiable World Model** ([arXiv:2610.28480](https://arxiv.org/abs/2610.28480), CoRL 2026), built on [mjlab](https://github.com/mujocolab/mjlab) / MuJoCo Warp. The original reproduction was implemented from the paper before the official code was released.
 
-The experimental branch `feat/official-window-value-normalization` adapts the newly released [official SuperMimic](https://github.com/HybridRobotics/supermimic): window-value reset sampling, WM/actor input normalization, LayerNorm/GELU hidden layers, analytic soft termination and critic value bounds. That branch introduced the reference-residual action option. Current Khan training on `codex/khan-muon-only` defaults to `q_default + 0.5 * actor_output` followed by the SDK target limits described below. See [Khan branch configuration and training commands](docs/KHAN_OFFICIAL_PORT.md). The benchmark results below describe the earlier reproduction, not this unbenchmarked training configuration.
+The experimental branch `feat/official-window-value-normalization` adapts the newly released [official SuperMimic](https://github.com/HybridRobotics/supermimic): window-value reset sampling, WM/actor input normalization, LayerNorm/GELU hidden layers, analytic soft termination and critic value bounds. That branch introduced the reference-residual action option. Current Khan training on `codex/khan-muon-only` uses `q_default + 0.5 * actor_output` directly as the default PD target. See [Khan branch configuration and training commands](docs/KHAN_OFFICIAL_PORT.md). The benchmark results below describe the earlier reproduction, not this unbenchmarked training configuration.
 
 ![G1 policy tracking BONES-SEED motions](media/g1_boneseed_highlights.gif)
 
@@ -132,11 +132,11 @@ On `codex/khan-muon-only`, fresh Khan runs use the window-value reset sampler.
 Action at source frame `f` scores the resulting state against reference `f`.
 A complete N-frame motion has N rewards, including one at the final frame.
 Imagination keeps the final reward and drops the clip-end bootstrap after that
-last action. The simulator and world model clamp absolute PD targets to the
-named [SDK joint bounds](src/supermimic/robots/khan_target_limits.py).
-The four virtual ankle pitch/roll targets use [−2, 2] rad. The actor and its
-action history use raw policy outputs. Checkpoints trained at `d16a091` retain
-their original execution and scoring conventions on evaluation and resume.
+last action. The Khan server launchers default to `--no-sdk-target-limits` for
+fresh training. Collection and the world model both use the affine PD target.
+For a bounded comparison, `--sdk-target-limits` applies the named SDK bounds
+and a [−2, 2] rad interval for each virtual ankle pitch/roll target. Evaluation
+and resume use the checkpoint's execution and scoring conventions.
 
 The smoke command keeps production hidden layers, batches, H=32 and UTD=0.4, with
 32 environments for 50 steps; activation recomputation stays off by default.

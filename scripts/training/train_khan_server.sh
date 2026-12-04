@@ -17,6 +17,7 @@ REPLAY_SAMPLING=''
 WM_REPRESENTATION=''
 OPTIMIZER=adam
 ACTUATOR_DELAY=True
+SDK_TARGET_LIMITS=''
 ANKLE_ACTION_SECOND_DIFF_WEIGHT=-0.02
 ACTION_MODE=default
 FOOT_TRACKING=0
@@ -62,8 +63,7 @@ No dataset is downloaded. This branch uses window-value sampling every 20
 physical steps (memory 256), WM input running normalization + LayerNorm/GELU,
 analytic soft termination, actor obs/goal running normalization, actor/critic
 LayerNorm/GELU hidden blocks and critic upper bounds (11.2 by default). Bootstrap successors
-stay within their source clip. Fresh runs score each source frame once and clamp
-absolute PD targets to the SDK limits with four ankle PR targets in [-2,2] rad.
+stay within their source clip. Fresh runs score each source frame once.
 
 Options:
   --num-envs N                Parallel robot environments (default: 4096)
@@ -80,6 +80,8 @@ Options:
   --goal-noise               Enable Isaac encoder goal noise (default)
   --no-actuator-delay        Disable actuator delay
   --actuator-delay           Enable held 0–20 ms delay (default); first control step is immediate
+  --no-sdk-target-limits     Use the affine PD targets directly in collection and WM (fresh default)
+  --sdk-target-limits        Clip PD targets to SDK bounds, including ankle PR [-2,2] rad
   --no-ankle-action-second-diff  Disable the ankle penalty for matching older runs
   --update-capture          Capture full WM and Actor/Critic updates (default; single GPU)
   --no-update-capture       Use ordinary learner updates for comparison
@@ -125,6 +127,8 @@ while (($#)); do
         --goal-noise) GOAL_NOISE_Z=0.01; GOAL_NOISE_JOINT_POS=0.05; shift ;;
         --no-actuator-delay) ACTUATOR_DELAY=False; shift ;;
         --actuator-delay) ACTUATOR_DELAY=True; shift ;;
+        --no-sdk-target-limits) SDK_TARGET_LIMITS=False; shift ;;
+        --sdk-target-limits) SDK_TARGET_LIMITS=True; shift ;;
         --no-ankle-action-second-diff) ANKLE_ACTION_SECOND_DIFF_WEIGHT=0.0; shift ;;
         --update-capture) UPDATE_CAPTURE=1; shift ;;
         --no-update-capture) UPDATE_CAPTURE=0; shift ;;
@@ -221,6 +225,9 @@ fi
 if [[ -n "$WM_REPRESENTATION" ]]; then
     command+=(--world-model.state-spec.representation "$WM_REPRESENTATION")
 fi
+if [[ -n "$SDK_TARGET_LIMITS" ]]; then
+    command+=(--env.sdk-target-limits "$SDK_TARGET_LIMITS")
+fi
 # Additional foot rewards are independent of foot payload randomization.
 RAW_REWARD_CAP=0.112
 CRITIC_UPPER_BOUND=11.2
@@ -257,7 +264,8 @@ if [[ "$ACTION_MODE" == default ]]; then
 else
     printf '[INFO] Actions: reference_residual; PD target=raw clean q_ref(t+1) + 0.5*decoder_output; beta 1\n'
 fi
-printf '%s\n' '[INFO] Fresh Khan runs clamp the PD target to SDK bounds (ankle PR ±2 rad) and score the final source frame once.'
+printf '[INFO] SDK PD target limits for collection and WM: %s\n' "${SDK_TARGET_LIMITS:-off for fresh runs, inherited on resume}"
+printf '%s\n' '[INFO] Fresh Khan runs score the final source frame once.'
 printf '[INFO] Encoder goal noise: z +/- %s m, q +/- %s rad; then running normalization; critic/reward stay clean\n' "$GOAL_NOISE_Z" "$GOAL_NOISE_JOINT_POS"
 printf '[INFO] Physical collection execution noise: 0 on all 27 joints\n'
 printf '[INFO] Four-ankle action second-difference weight: %s (scored from step 3)\n' "$ANKLE_ACTION_SECOND_DIFF_WEIGHT"

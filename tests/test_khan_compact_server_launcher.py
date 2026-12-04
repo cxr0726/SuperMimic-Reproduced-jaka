@@ -65,6 +65,17 @@ def parse_config(output):
     return tyro.cli(TrainConfig, args=printed_command(output)[4:], console_outputs=False)
 
 
+@pytest.mark.parametrize("flag,enabled", [("--no-sdk-target-limits", False), ("--sdk-target-limits", True)])
+def test_sdk_target_switch_applies_to_collection_and_imagination(project, flag, enabled):
+    result = run_launcher(project, "--dry-run", flag)
+    assert result.returncode == 0, result.stderr
+    cfg = parse_config(result.stdout)
+    assert cfg.env.sdk_target_limits is enabled
+    resolve_training_observations(cfg)
+    assert cfg.world_model.sdk_target_limits is enabled
+    assert cfg.env.score_last_frame_once
+
+
 def test_learning_execution_flags_can_disable_capture_without_changing_batches(project):
     result = run_launcher(project, "--dry-run", "--no-update-capture", "--no-batch-reference-encoder")
     assert result.returncode == 0, result.stderr
