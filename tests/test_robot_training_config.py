@@ -250,7 +250,7 @@ def test_khan_sdk_limit_defaults_and_checkpoint_physics():
     fresh = TrainConfig(robot="khan_mini")
     resolve_training_observations(fresh)
     assert fresh.env.sdk_target_limits is False and fresh.world_model.sdk_target_limits is False
-    assert fresh.env.score_last_frame_once
+    assert fresh.env.score_last_frame_once is False
 
 
 @pytest.mark.parametrize("saved,enabled", [
@@ -269,11 +269,11 @@ def test_khan_resume_inherits_sdk_target_limits(saved, enabled):
 def test_khan_clip_scoring_defaults_and_checkpoint_compatibility():
     fresh = TrainConfig(robot="khan_mini")
     resolve_training_observations(fresh)
-    assert fresh.env.score_last_frame_once
-    for saved in ({}, {"score_last_frame_once": True}):
+    assert fresh.env.score_last_frame_once is False
+    for saved in ({}, {"score_last_frame_once": False}, {"score_last_frame_once": True}):
         resumed = TrainConfig(robot="khan_mini")
         resolve_training_observations(resumed, checkpoint_config={"env": saved})
-        assert resumed.env.score_last_frame_once == bool(saved)
+        assert resumed.env.score_last_frame_once is saved.get("score_last_frame_once", False)
     changed = TrainConfig(robot="khan_mini")
     changed.env.score_last_frame_once = True
     with pytest.raises(ValueError, match="clip-end convention"):

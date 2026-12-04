@@ -86,7 +86,7 @@ def test_new_clip_scoring_is_checked_against_saved_physical_contract():
     ("reset_root_z_offset", 0.0), ("domain_randomization", False),
     ("action_noise_std", 0.1),
     ("ankle_action_second_diff_weight", -0.02),
-    ("score_last_frame_once", False),
+    ("score_last_frame_once", True),
 ])
 def test_resume_rejects_changed_delay_or_reset_before_loading_weights(tmp_path, field, value):
     from dataclasses import asdict

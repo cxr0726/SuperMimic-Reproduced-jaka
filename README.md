@@ -130,9 +130,10 @@ this update keeps the existing Khan reset sampler.
 
 On `codex/khan-muon-only`, fresh Khan runs use the window-value reset sampler.
 Action at source frame `f` scores the resulting state against reference `f`.
-A complete N-frame motion has N rewards, including one at the final frame.
-Imagination keeps the final reward and drops the clip-end bootstrap after that
-last action. The Khan server launchers default to `--no-sdk-target-limits` for
+Fresh training uses the `d16a091` clip boundary. A rollout from frame zero
+scores the final reference twice when it reaches the natural timeout.
+An imagined window can end at the final reference state and bootstrap its value.
+The Khan server launchers default to `--no-sdk-target-limits` for
 fresh training. Collection and the world model both use the affine PD target.
 For a bounded comparison, `--sdk-target-limits` applies the named SDK bounds
 and a [−2, 2] rad interval for each virtual ankle pitch/roll target. Evaluation

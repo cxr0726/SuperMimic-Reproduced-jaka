@@ -62,7 +62,7 @@ at least 32 remaining reference steps. Activation recomputation remains disabled
 This branch uses window-value sampling every 20 physical steps (memory 256),
 WM input running normalization + LayerNorm/GELU, analytic soft termination,
 actor obs/goal running normalization, Actor/Critic LayerNorm/GELU and critic upper bounds (11.2 by default).
-Fresh runs score each source frame once, including the final frame.
+Fresh runs use the d16a091 clip boundary and bootstrap at the final reference state.
 Reference FK compilation is opt-in;
 its effect on total training throughput depends on the target GPU.
 
@@ -285,7 +285,7 @@ else
     printf '[INFO] Actions: reference_residual; PD target=raw clean q_ref(t+1) + 0.5*decoder_output; beta 1\n'
 fi
 printf '[INFO] SDK PD target limits for collection and WM: %s\n' "${SDK_TARGET_LIMITS:-off for fresh runs, inherited on resume}"
-printf '%s\n' '[INFO] Fresh Khan runs score the final source frame once.'
+printf '%s\n' '[INFO] Clip timing: d16a091 for fresh runs, inherited from the checkpoint on resume.'
 printf '[INFO] Encoder goal noise: z +/- %s m, q +/- %s rad; then running normalization; critic/reward stay clean\n' "$GOAL_NOISE_Z" "$GOAL_NOISE_JOINT_POS"
 printf '[INFO] Physical collection execution noise: 0 on all 27 joints\n'
 printf '[INFO] Four-ankle action second-difference weight: %s (scored from step 3)\n' "$ANKLE_ACTION_SECOND_DIFF_WEIGHT"

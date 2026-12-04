@@ -47,7 +47,7 @@ class EnvCfg:
     sdk_target_limits: bool | None = None  # Off for fresh runs. Resume inherits the checkpoint.
     wm_delay_history: bool | None = None  # Khan delayed training defaults to explicit command history.
     reset_root_z_offset: float | None = None  # Actual robot only: Khan .05 m, G1 zero
-    score_last_frame_once: bool | None = None  # Fresh Khan scores each source frame exactly once.
+    score_last_frame_once: bool | None = None  # Off for fresh runs. Resume inherits the checkpoint.
     sampling_mode: str = "return"
     reset_sampler: Literal["legacy", "window_value"] = "window_value"
     return_horizon: int = 20
@@ -166,7 +166,7 @@ def resolve_training_observations(cfg: TrainConfig, *, checkpoint_config: dict |
     cfg.world_model.sdk_target_limits = cfg.env.sdk_target_limits
     saved_tail = None if checkpoint_config is None else checkpoint_clip_scoring(checkpoint_config.get("env", {}))
     if cfg.env.score_last_frame_once is None:
-        cfg.env.score_last_frame_once = cfg.robot == "khan_mini" if saved_tail is None else saved_tail
+        cfg.env.score_last_frame_once = False if saved_tail is None else saved_tail
     if saved_tail is not None and cfg.env.score_last_frame_once != saved_tail:
         raise ValueError("Changing the checkpoint clip-end convention requires a fresh training run")
     cfg.env.action_noise_std = resolve_action_noise_std(cfg.robot, cfg.env.action_noise_std)

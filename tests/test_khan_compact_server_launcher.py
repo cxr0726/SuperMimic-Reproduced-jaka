@@ -73,7 +73,7 @@ def test_sdk_target_switch_applies_to_collection_and_imagination(project, flag, 
     assert cfg.env.sdk_target_limits is enabled
     resolve_training_observations(cfg)
     assert cfg.world_model.sdk_target_limits is enabled
-    assert cfg.env.score_last_frame_once
+    assert cfg.env.score_last_frame_once is False
 
 
 def test_learning_execution_flags_can_disable_capture_without_changing_batches(project):
